@@ -1,0 +1,135 @@
+name: Sync Community YARA Rules
+
+on:
+  schedule:
+    # Weekly every Monday at 09:00 UTC (1 hour after upstream embargo build)
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-community-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install yara-python
+        run: pip install "yara-python>=4.3.1,<5.0.0"
+
+      - name: Fetch and verify DRL 1.1 Community YARA feed
+        id: fetch
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+          import yara
+
+          BASE_URL = "https://api.malwaretracker.com/v1/rules/community"
+          CORE_FILES = (
+              "quicksand_exploits.yara",
+              "quicksand_exe.yara",
+              "quicksand_pdf.yara",
+          )
+
+          req = urllib.request.Request(
+              f"{BASE_URL}/manifest",
+              headers={"User-Agent": "QuickSand-Community-Sync/1.0"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              manifest = json.loads(resp.read().decode("utf-8"))
+
+          if manifest.get("tier") != "community":
+              raise SystemExit(f"Unexpected feed tier: {manifest.get('tier')!r}")
+
+          files_meta = manifest.get("files") or {}
+          staged = {}
+          for fname in CORE_FILES:
+              entry = files_meta.get(fname)
+              if not isinstance(entry, dict) or not entry.get("sha256"):
+                  raise SystemExit(f"Manifest missing {fname}")
+              file_url = f"{BASE_URL}/file/{fname}"
+              f_req = urllib.request.Request(
+                  file_url,
+                  headers={"User-Agent": "QuickSand-Community-Sync/1.0"},
+              )
+              with urllib.request.urlopen(f_req, timeout=30) as f_resp:
+                  raw = f_resp.read()
+              actual_sha = hashlib.sha256(raw).hexdigest()
+              expected_sha = str(entry["sha256"]).strip().lower()
+              if actual_sha != expected_sha:
+                  raise SystemExit(
+                      f"SHA-256 mismatch for {fname}: got {actual_sha}, expected {expected_sha}"
+                  )
+              # Pre-swap compile check with strict warning enforcement
+              yara.compile(source=raw.decode("utf-8"), error_on_warning=True)
+              staged[fname] = raw
+
+          dest_dir = Path("src/quicksand")
+          for fname, raw in staged.items():
+              (dest_dir / fname).write_bytes(raw)
+
+          version = str(manifest.get("version") or "latest")
+          total = str(manifest.get("total_rules") or "")
+          graduated = ", ".join(manifest.get("graduated_rules") or []) or "none"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"total={total}\n")
+              fh.write(f"graduated={graduated}\n")
+
+          print(f"Verified and staged Community rules v{version} (total={total}, graduated={graduated})")
+          PY
+
+      - name: Run QuickSand security & YARA test suite
+        run: |
+          python3 tests/test_security.py
+          python3 tests/test_rules_feed.py
+
+      - name: Open Pull Request if Community rules changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- src/quicksand/*.yara; then
+            echo "No community rule changes to publish."
+            exit 0
+          fi
+
+          VERSION="${{ steps.fetch.outputs.version }}"
+          BRANCH="rules-sync/${VERSION}"
+
+          git config user.name "QuickSand Rules Bot"
+          git config user.email "bot@malwaretracker.com"
+          git checkout -b "${BRANCH}"
+          git add src/quicksand/quicksand_exploits.yara src/quicksand/quicksand_exe.yara src/quicksand/quicksand_pdf.yara
+          git commit -m "chore(rules): sync community signatures (${VERSION})"
+          git push --force-with-lease origin "${BRANCH}"
+
+          EXISTING_PR="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${EXISTING_PR}" ]; then
+            echo "Updated existing PR #${EXISTING_PR} for branch ${BRANCH}."
+            exit 0
+          fi
+
+          gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base main \
+            --head "${BRANCH}" \
+            --title "Community YARA Signatures Sync (${VERSION})" \
+            --body "Automated weekly sync of DRL 1.1 Community YARA signatures (60-day embargo window).
+
+          - **Feed version:** \`${VERSION}\`
+          - **Total community rules:** ${{ steps.fetch.outputs.total }}
+          - **Graduated from Pro:** ${{ steps.fetch.outputs.graduated }}
+          - Verified SHA-256 digests, \`yara.compile(error_on_warning=True)\`, \`tests/test_security.py\`, and \`tests/test_rules_feed.py\`."
