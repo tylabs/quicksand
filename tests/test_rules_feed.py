@@ -578,6 +578,88 @@ def test_cloud_run_feed_endpoints_watermarking_and_live_gcs_rules(monkeypatch):
             server.server_close()
 
 
+def test_extra_rules_and_enable_ai_safety_scanning(monkeypatch):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pro_dir = root / "pro_rules"
+        _write_minimal_rule_set(pro_dir, "PRO_BASE", "probase", include_ai=True)
+
+        custom_rule = root / "soc_dlp.yara"
+        custom_rule.write_text(
+            'rule soc_confidential_marker {\n'
+            '  meta:\n    is_warning = true\n    rank = 6\n    sigtype = "soc_dlp"\n    desc = "SOC DLP marker"\n'
+            '  strings:\n    $s = "TOP_SECRET_CANARY_99"\n'
+            '  condition:\n    $s\n}\n',
+            encoding="utf-8",
+        )
+
+        # 1. Default (enable_ai=False): AI safety rule does NOT run automatically
+        pdf_ai = b"%PDF-1.6\n1 0 obj\n(AI_PRO_BASE)\nendobj\n%%EOF\n"
+        q_off = qs_cls(pdf_ai, rules_dir=pro_dir, timeout=5)
+        q_off.process()
+        assert "probase_ai" not in json.dumps(q_off.results["results"])
+
+        # 2. enable_ai=True automatically resolves quicksand_ai_safety.yara from rules_dir
+        q_on = qs_cls(pdf_ai, rules_dir=pro_dir, enable_ai=True, timeout=5)
+        q_on.process()
+        assert "probase_ai" in json.dumps(q_on.results["results"])
+
+        # 3. QUICKSAND_ENABLE_AI=1 env var enables it automatically (and catches Unicode Tag smuggling!)
+        monkeypatch.setenv("QUICKSAND_ENABLE_AI", "1")
+        tag_smuggled = "".join(chr(0xE0000 + ord(c)) for c in "AI_PRO_BASE").encode("utf-8")
+        pdf_tag = b"%PDF-1.6\n1 0 obj\n(" + tag_smuggled + b")\nendobj\n%%EOF\n"
+        q_env = qs_cls(pdf_tag, rules_dir=pro_dir, timeout=5)
+        q_env.process()
+        assert "probase_ai" in json.dumps(q_env.results["results"])
+        monkeypatch.delenv("QUICKSAND_ENABLE_AI", raising=False)
+
+        # 4. enable_ai=True skips gracefully when quicksand_ai_safety.yara is absent (Community install)
+        comm_dir = root / "comm_only"
+        _write_minimal_rule_set(comm_dir, "COMM_ONLY", "commonly", include_ai=False)
+        q_graceful = qs_cls(pdf_ai, rules_dir=comm_dir, enable_ai=True, timeout=5)
+        q_graceful.process()
+        assert q_graceful.aiyara is None
+        assert q_graceful.extrarules == []
+
+        # 5. Generic extrayara + QUICKSAND_EXTRA_RULES scan arbitrary custom YARA rulesets
+        q_extra = qs_cls(
+            b"Document containing TOP_SECRET_CANARY_99 inside body.",
+            rules_dir=comm_dir,
+            extrayara=custom_rule,
+            timeout=5,
+        )
+        q_extra.process()
+        assert q_extra.results["warning"] >= 1
+        assert q_extra.results["score"] >= 6
+        assert "soc_confidential_marker" in json.dumps(q_extra.results["results"])
+
+        monkeypatch.setenv("QUICKSAND_EXTRA_RULES", str(custom_rule))
+        q_extra_env = qs_cls(
+            b"Env extra rules test TOP_SECRET_CANARY_99",
+            rules_dir=comm_dir,
+            timeout=5,
+        )
+        q_extra_env.process()
+        assert "soc_confidential_marker" in json.dumps(q_extra_env.results["results"])
+        monkeypatch.delenv("QUICKSAND_EXTRA_RULES", raising=False)
+
+        # 6. CLI flags --ai-safety and --extra-rules work end-to-end
+        sample_file = root / "sample.pdf"
+        sample_file.write_bytes(b"%PDF-1.6\n1 0 obj\n(AI_PRO_BASE TOP_SECRET_CANARY_99)\nendobj\n%%EOF\n")
+        out_json = root / "report.json"
+        qm.main([
+            "--rules-dir", str(pro_dir),
+            "--ai-safety",
+            "--extra-rules", str(custom_rule),
+            "-o", str(out_json),
+            str(sample_file),
+        ])
+        report = json.loads(out_json.read_text(encoding="utf-8"))
+        rep_text = json.dumps(report["results"])
+        assert "probase_ai" in rep_text
+        assert "soc_confidential_marker" in rep_text
+
+
 if __name__ == "__main__":
     ran = 0
     for name, fn in list(globals().items()):

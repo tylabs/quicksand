@@ -4049,6 +4049,9 @@ class quicksand:
         execyara: Optional[str] = None,
         pdfyara: Optional[str] = None,
         rules_dir: Optional[Union[str, Path]] = None,
+        extrayara: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+        aiyara: Optional[Union[str, Path]] = None,
+        enable_ai: Optional[bool] = None,
         password: Optional[Union[str, Sequence[str]]] = None,
         max_total_bytes: int = MAX_TOTAL_EXTRACTED_BYTES,
         max_captured_bytes: int = MAX_CAPTURED_BYTES,
@@ -4065,6 +4068,11 @@ class quicksand:
             execyara: Optional path to a custom executable YARA rules file.
             pdfyara: Optional path to a custom PDF YARA rules file.
             rules_dir: Optional directory containing ``quicksand_{exploits,exe,pdf}.yara``.
+            extrayara: Optional path (or sequence of paths) to additional YARA rule file(s)
+                scanned across every extracted stream.
+            aiyara: Optional explicit path to ``quicksand_ai_safety.yara`` (implies ``enable_ai=True``).
+            enable_ai: If ``True`` (or ``QUICKSAND_ENABLE_AI=1``), automatically load and scan
+                ``quicksand_ai_safety.yara`` from ``rules_dir`` / Pro feed if present.
             password: Optional password (or sequence of passwords) for decrypting
                 protected Office documents, ZIP archives, and custom-key CaRT files.
             max_total_bytes: Cumulative extracted byte budget per file (``0`` for unlimited).
@@ -4088,6 +4096,9 @@ class quicksand:
                         execyara=execyara,
                         pdfyara=pdfyara,
                         rules_dir=rules_dir,
+                        extrayara=extrayara,
+                        aiyara=aiyara,
+                        enable_ai=enable_ai,
                         password=password,
                         max_total_bytes=max_total_bytes,
                         max_captured_bytes=max_captured_bytes,
@@ -4113,6 +4124,9 @@ class quicksand:
         execyara: Optional[str] = None,
         pdfyara: Optional[str] = None,
         rules_dir: Optional[Union[str, Path]] = None,
+        extrayara: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
+        aiyara: Optional[Union[str, Path]] = None,
+        enable_ai: Optional[bool] = None,
         password: Optional[Union[str, Sequence[str]]] = None,
         max_total_bytes: int = MAX_TOTAL_EXTRACTED_BYTES,
         max_captured_bytes: int = MAX_CAPTURED_BYTES,
@@ -4130,6 +4144,11 @@ class quicksand:
             pdfyara: Optional override path for ``quicksand_pdf.yara``.
             rules_dir: Optional directory containing ``quicksand_{exploits,exe,pdf}.yara``
                 (overrides ``QUICKSAND_RULES_DIR``, installed rule packs, and synced feeds).
+            extrayara: Optional path (or sequence of paths) to additional YARA rule file(s)
+                scanned automatically across all extracted streams (also reads ``QUICKSAND_EXTRA_RULES``).
+            aiyara: Optional explicit path to ``quicksand_ai_safety.yara`` (implies ``enable_ai=True``).
+            enable_ai: If ``True`` (or ``QUICKSAND_ENABLE_AI=1``), resolve and scan
+                ``quicksand_ai_safety.yara`` from ``rules_dir`` / synced Pro feed if present.
             password: Optional password (or sequence of passwords) to try when decrypting
                 encrypted Office files, ZIP archives, and custom-key CaRT containers.
             max_total_bytes: Cumulative extracted byte budget across nested streams (``0`` = no limit).
@@ -4211,6 +4230,49 @@ class quicksand:
         self.exploitrules = self._compile_yara_cached(self.exploityara)
         self.execrules = self._compile_yara_cached(self.execyara)
         self.pdfrules = self._compile_yara_cached(self.pdfyara)
+
+        # Optional extra YARA rulesets (e.g. Pro AI/RAG safety rules or custom SOC rules)
+        self._extra_scanned_locs: Set[Tuple[str, int]] = set()
+        self.extrayara: List[str] = []
+        self.extrarules: List[Tuple[str, Any]] = []
+        self.aiyara: Optional[str] = None
+
+        env_ai = (os.environ.get("QUICKSAND_ENABLE_AI") or "").strip().lower() in ("1", "true", "yes", "on")
+        ai_enabled = bool(aiyara is not None or (enable_ai if enable_ai is not None else env_ai))
+        if ai_enabled:
+            if aiyara is not None:
+                ai_path_str = str(Path(aiyara).expanduser())
+                self.aiyara = ai_path_str
+                self.extrayara.append(ai_path_str)
+                self.extrarules.append(("ai_safety", self._compile_yara_cached(ai_path_str)))
+            else:
+                resolved_ai = _resolve_default_yara_path("quicksand_ai_safety.yara", rules_dir=rules_dir)
+                if Path(resolved_ai).is_file():
+                    self.aiyara = resolved_ai
+                    self.extrayara.append(resolved_ai)
+                    self.extrarules.append(("ai_safety", self._compile_yara_cached(resolved_ai)))
+                else:
+                    self.msg("AI safety rules enabled, but quicksand_ai_safety.yara was not found; skipping.")
+
+        raw_extra_paths: List[str] = []
+        env_extra = (os.environ.get("QUICKSAND_EXTRA_RULES") or "").strip()
+        if env_extra:
+            raw_extra_paths.extend(p.strip() for p in env_extra.split(os.pathsep) if p.strip())
+        if extrayara is not None:
+            if isinstance(extrayara, (str, Path)):
+                raw_extra_paths.append(str(extrayara))
+            else:
+                raw_extra_paths.extend(str(p) for p in extrayara if str(p).strip())
+
+        seen_extra = set(self.extrayara)
+        for raw_p in raw_extra_paths:
+            expanded = str(Path(raw_p).expanduser())
+            if expanded in seen_extra:
+                continue
+            seen_extra.add(expanded)
+            label = "ai_safety" if Path(expanded).name == "quicksand_ai_safety.yara" else "extra"
+            self.extrayara.append(expanded)
+            self.extrarules.append((label, self._compile_yara_cached(expanded)))
 
     def _deadline(self) -> Optional[float]:
         """Return absolute epoch deadline if ``self.timeout > 0`` and ``process()`` has started."""
@@ -4438,6 +4500,11 @@ class quicksand:
                     except (ValueError, TypeError):
                         pass
 
+            effective_type = (
+                rule_type
+                if rule_type in ("exploit", "execute", "pdf")
+                else str(meta.get("sigtype") or rule_type)
+            )
             if self.strings:
                 if isinstance(match.strings, list):
                     formatted_strings = self.format_yara_strings(match.strings)
@@ -4447,14 +4514,14 @@ class quicksand:
                     "rule": match.rule,
                     "desc": desc,
                     "strings": formatted_strings,
-                    "type": rule_type,
+                    "type": effective_type,
                     "mitre": mitre,
                 }
             else:
                 entry = {
                     "rule": match.rule,
                     "desc": desc,
-                    "type": rule_type,
+                    "type": effective_type,
                     "mitre": mitre,
                 }
 
@@ -4462,14 +4529,44 @@ class quicksand:
             if rule_type == "exploit":
                 self.msg(f"YARA EXPLOIT: {loc_str}:{match.rule}")
 
+    def scan_extra(self, item: bytes, loc: str) -> None:
+        """Scan ``item`` against all configured optional extra YARA rulesets (e.g. AI safety, custom SOC).
+
+        Deduplicates per ``(loc, len(item))`` so streams scanned by both ``scan_pdf`` and
+        ``scan_exploit`` are only evaluated once by each extra ruleset, and automatically runs
+        Unicode evasion normalization for hidden tag/bidi prompt injections.
+        """
+        if not self.extrarules or not item or self._is_timed_out():
+            return
+        loc_str = str(loc)
+        dedup_key = (loc_str, len(item))
+        if dedup_key in self._extra_scanned_locs:
+            return
+        self._extra_scanned_locs.add(dedup_key)
+
+        for label, compiled_rules in self.extrarules:
+            self._scan_rules(compiled_rules, item, loc_str, label)
+
+        if not loc_str.endswith("-unicode_normalized") and len(item) <= 4 * 1024 * 1024:
+            norm_bytes = normalize_unicode_evasion(item)
+            if norm_bytes:
+                norm_loc = f"{loc_str}-unicode_normalized"
+                norm_key = (norm_loc, len(norm_bytes))
+                if norm_key not in self._extra_scanned_locs:
+                    self._extra_scanned_locs.add(norm_key)
+                    for label, compiled_rules in self.extrarules:
+                        self._scan_rules(compiled_rules, norm_bytes, norm_loc, label)
+
     def scan_exploit(self, item: bytes, loc: str) -> None:
-        """Scan ``item`` against the document exploit YARA ruleset.
+        """Scan ``item`` against the document exploit YARA ruleset (and any configured extra rules).
 
         Args:
             item: Binary buffer to scan.
             loc: Stream location identifier.
         """
         self._scan_rules(self.exploitrules, item, loc, "exploit")
+        if self.extrarules:
+            self.scan_extra(item, loc)
 
     def scan_exec(self, item: bytes, loc: str) -> None:
         """Scan ``item`` against the executable YARA ruleset.
@@ -4481,13 +4578,15 @@ class quicksand:
         self._scan_rules(self.execrules, item, loc, "execute")
 
     def scan_pdf(self, item: bytes, loc: str) -> None:
-        """Scan ``item`` against the PDF exploit YARA ruleset.
+        """Scan ``item`` against the PDF exploit YARA ruleset (and any configured extra rules).
 
         Args:
             item: Binary buffer to scan.
             loc: Stream location identifier.
         """
         self._scan_rules(self.pdfrules, item, loc, "pdf")
+        if self.extrarules:
+            self.scan_extra(item, loc)
 
     def analyse_pdf(self, doc: bytes, loc: str) -> None:
         """Analyze a PDF document and decode all compressed/filtered object streams natively.
@@ -4728,6 +4827,17 @@ class quicksand:
             name_loc = f"{loc}-cart_filename"
             self.scan_exploit(name_bytes, name_loc)
             self._capture_stream(name_loc, name_bytes)
+
+        if self.extrarules and (opt_header or opt_footer):
+            try:
+                meta_blob = json.dumps(
+                    {"header": opt_header, "footer": opt_footer},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ).encode("utf-8", errors="replace")
+                self.scan_extra(meta_blob, f"{loc}-cart_metadata")
+            except Exception:
+                pass
 
         if loc == "root":
             self.results["cart"] = cart_meta
@@ -6039,6 +6149,9 @@ def process_file(file_path: str, args: argparse.Namespace) -> None:
         execyara=args.exe,
         pdfyara=args.pdf,
         rules_dir=getattr(args, "rules_dir", None),
+        extrayara=getattr(args, "extra_rules", None),
+        aiyara=getattr(args, "ai_rules", None),
+        enable_ai=True if getattr(args, "ai_safety", False) else None,
         password=args.password,
     )
     qs.process()
@@ -6084,6 +6197,9 @@ def process_directory(dir_path: str, args: argparse.Namespace) -> None:
         execyara=args.exe,
         pdfyara=args.pdf,
         rules_dir=getattr(args, "rules_dir", None),
+        extrayara=getattr(args, "extra_rules", None),
+        aiyara=getattr(args, "ai_rules", None),
+        enable_ai=True if getattr(args, "ai_safety", False) else None,
         password=args.password,
     )
 
@@ -6249,6 +6365,27 @@ def main(args: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         type=str,
         metavar="DIR",
+    )
+    rules_group.add_argument(
+        "--extra-rules",
+        help="additional YARA rule file to scan across all extracted streams (repeatable; also reads QUICKSAND_EXTRA_RULES)",
+        action="append",
+        default=None,
+        type=str,
+        metavar="FILE",
+    )
+    rules_group.add_argument(
+        "--ai-safety", "--ai",
+        dest="ai_safety",
+        help="enable AI/RAG prompt-injection scanning using Pro quicksand_ai_safety.yara (also reads QUICKSAND_ENABLE_AI=1)",
+        action="store_true",
+    )
+    rules_group.add_argument(
+        "--ai-rules",
+        help="explicit path to quicksand_ai_safety.yara (implies --ai-safety)",
+        default=None,
+        type=str,
+        metavar="FILE",
     )
     rules_group.add_argument(
         "--update", "--update-rules",

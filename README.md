@@ -218,6 +218,8 @@ Returns a dictionary mapping `{filepath: qs.results, ...}`.
 - `password` (`str` or `Sequence[str]`, default `None`): Password(s) to try when decrypting password-protected Office documents, ZIP archives (`ZipCrypto` & `WZ_AES`), and custom-key CaRT containers (tried before the built-in default password lists).
 - `exploityara`, `execyara`, `pdfyara` (`str`, default `None`): Custom paths to override individual YARA rule files.
 - `rules_dir` (`str` or `Path`, default `None`): Directory containing `quicksand_{exploits,exe,pdf}.yara` (takes precedence over `QUICKSAND_RULES_DIR`, installed rule packs, synced feeds, and bundled rules).
+- `enable_ai` (`bool`, default `None`): Enable AI/RAG prompt-injection scanning using Pro `quicksand_ai_safety.yara` (also controlled via `QUICKSAND_ENABLE_AI=1`, `--ai-safety`, or explicit `aiyara=` path).
+- `extrayara` (`str`, `Path`, or sequence of paths, default `None`): One or more additional custom YARA rule files to scan across every extracted stream (also controlled via `QUICKSAND_EXTRA_RULES` or repeatable `--extra-rules FILE`).
 
 ---
 

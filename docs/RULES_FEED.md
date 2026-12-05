@@ -18,6 +18,15 @@ quicksand --update-rules   # (or: quicksand --update)
 
 # Subsequent scans automatically use the synced Pro signatures:
 quicksand suspicious.doc
+
+# Enable Pro AI/RAG prompt-injection scanning (quicksand_ai_safety.yara):
+quicksand --ai-safety suspicious.pdf
+# Or persistently via environment variable:
+export QUICKSAND_ENABLE_AI=1
+
+# Add any custom SOC / DLP YARA rule files across all extracted streams:
+quicksand --extra-rules /etc/quicksand/custom_soc.yara suspicious.doc
+# Or via QUICKSAND_EXTRA_RULES=/path/a.yara:/path/b.yara
 ```
 
 You can also pass flags explicitly or override the feed URL for internal mirrors:
