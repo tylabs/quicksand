@@ -1330,6 +1330,446 @@ def test_dockerfiles_requirements_and_frontend_xss_hardening():
             assert must_escape in js_text, f"{js_rel} missing {must_escape}"
 
 
+def _rules_from_qs(qs_obj) -> set:
+    return {
+        hit["rule"]
+        for hits in qs_obj.results.get("results", {}).values()
+        for hit in hits
+    }
+
+
+def _build_encrypted_pdf_fixture(
+    stream_plain: bytes,
+    js_plain: bytes,
+    version: int = 1,
+    revision: int = 2,
+    use_aes: bool = False,
+    password: str = "",
+) -> bytes:
+    """Build a minimal ISO 32000-1 encrypted PDF (V=1/2/4, R=2/3/4, RC4 or AES-128)."""
+    pad_str = qm._PDF_ENCRYPT_PADDING
+    id0 = b"\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x00"
+    p_val = -4
+    key_len = 5 if version == 1 else 16
+    o_val = b"\xaa" * 32
+
+    pw_padded = (password.encode("latin1")[:32] + pad_str)[:32]
+    h = hashlib.md5(pw_padded + o_val + struct.pack("<I", p_val & 0xFFFFFFFF) + id0).digest()
+    if revision >= 3:
+        for _ in range(50):
+            h = hashlib.md5(h[:key_len]).digest()
+    file_key = h[:key_len]
+
+    if revision == 2:
+        u_val = qm._rc4(file_key, pad_str)
+    else:
+        chk = hashlib.md5(pad_str + id0).digest()
+        enc_u = qm._rc4(file_key, chk)
+        for i in range(1, 20):
+            enc_u = qm._rc4(bytes(b ^ i for b in file_key), enc_u)
+        u_val = enc_u + (b"\x00" * 16)
+
+    def enc_obj(oid: int, pt: bytes) -> bytes:
+        kin = file_key + struct.pack("<I", oid)[:3] + b"\x00\x00" + (b"sAlT" if use_aes else b"")
+        okey = hashlib.md5(kin).digest()[: min(key_len + 5, 16)]
+        if not use_aes:
+            return qm._rc4(okey, pt)
+        iv = bytes(range(16))
+        pad_n = 16 - (len(pt) % 16)
+        padded_pt = pt + bytes([pad_n]) * pad_n
+        rks = qm._aes_expand_key(okey)
+        out = bytearray(iv)
+        prev = iv
+        for off in range(0, len(padded_pt), 16):
+            blk = bytes(padded_pt[off + j] ^ prev[j] for j in range(16))
+            ct_blk = qm._aes_encrypt_block(blk, rks)
+            out.extend(ct_blk)
+            prev = ct_blk
+        return bytes(out)
+
+    enc_js_hex = enc_obj(1, js_plain).hex().encode("ascii")
+    enc_stream = enc_obj(2, zlib.compress(stream_plain))
+    cfm_part = b" /CF << /StdCF << /CFM /AESV2 /Length 16 >> >> /StmF /StdCF /StrF /StdCF" if use_aes else b""
+    len_part = f" /Length {key_len * 8}".encode("ascii") if version >= 2 else b""
+
+    return (
+        b"%PDF-1.6\n"
+        b"1 0 obj\n<< /Type /Catalog /OpenAction << /S /JavaScript /JS <"
+        + enc_js_hex
+        + b"> >> >>\nendobj\n"
+        b"2 0 obj\n<< /Filter /FlateDecode >>\nstream\n"
+        + enc_stream
+        + b"\nendstream\nendobj\n"
+        b"3 0 obj\n<< /Filter /Standard /V "
+        + str(version).encode("ascii")
+        + b" /R "
+        + str(revision).encode("ascii")
+        + len_part
+        + b" /P "
+        + str(p_val).encode("ascii")
+        + b" /O <"
+        + o_val.hex().encode("ascii")
+        + b"> /U <"
+        + u_val.hex().encode("ascii")
+        + b">"
+        + cfm_part
+        + b" >>\nendobj\n"
+        b"trailer\n<< /Root 1 0 R /Encrypt 3 0 R /ID [<"
+        + id0.hex().encode("ascii")
+        + b"> <"
+        + id0.hex().encode("ascii")
+        + b">] >>\n%%EOF\n"
+    )
+
+
+def _build_minimal_lnk(
+    idlist_leaf: bytes = b"report.txt",
+    args_text: str = "",
+    force_no_linkinfo: bool = False,
+) -> bytes:
+    """Build a minimal MS-SHLLINK (.lnk) binary for structural parser testing."""
+    flags = 0x01 | 0x80  # HasLinkTargetIDList | IsUnicode
+    if force_no_linkinfo:
+        flags |= 0x100
+    if args_text:
+        flags |= 0x20  # HasArguments
+
+    hdr = bytearray(76)
+    hdr[:20] = qm.LNK_MAGIC
+    struct.pack_into("<I", hdr, 20, flags)
+
+    # Single file ItemID (type 0x32) with short name at offset 12
+    item_body = bytearray(12)
+    item_body[0] = 0x32
+    item_body.extend(idlist_leaf + b"\x00")
+    if len(item_body) % 2 == 1:
+        item_body.append(0)
+    item = struct.pack("<H", len(item_body) + 2) + bytes(item_body)
+    idlist_bytes = item + b"\x00\x00"
+    out = bytearray(hdr)
+    out.extend(struct.pack("<H", len(idlist_bytes)))
+    out.extend(idlist_bytes)
+
+    if args_text:
+        out.extend(struct.pack("<H", len(args_text)))
+        out.extend(args_text.encode("utf-16-le"))
+    return bytes(out)
+
+
+def test_yara_rules_compile_without_warnings():
+    import yara
+
+    base = Path(__file__).resolve().parents[1] / "src" / "quicksand"
+    for fname in ("quicksand_exploits.yara", "quicksand_pdf.yara", "quicksand_exe.yara"):
+        yara.compile(filepath=str(base / fname), error_on_warning=True)
+
+
+def test_eml_long_header_and_trailing_crlf_attachment_extraction():
+    inner_doc = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    b64_att = base64.encodebytes(inner_doc).replace(b"\n", b"\r\n")
+    long_headers = (
+        b"Received: from mail.example.test by mx.example.test; Sat, 05 Dec 2026 12:00:00 +0000\r\n" * 6
+        + b"From: sender@example.test\r\n"
+        + b"To: receiver@example.test\r\n"
+        + b"Subject: Quarterly Report\r\n"
+        + b"MIME-Version: 1.0\r\n"
+        + b'Content-Type: multipart/mixed; boundary="BOUNDARY123"\r\n\r\n'
+        + b"--BOUNDARY123\r\n"
+        + b"Content-Type: text/plain\r\n\r\n"
+        + b"Please review the attached file.\r\n\r\n"
+        + b"--BOUNDARY123\r\n"
+        + b'Content-Type: application/octet-stream; name="notice.bin"\r\n'
+        + b"Content-Transfer-Encoding: base64\r\n"
+        + b'Content-Disposition: attachment; filename="notice.bin"\r\n\r\n'
+        + b64_att
+        + b"\r\n\r\n--BOUNDARY123--\r\n"
+    )
+    assert long_headers.index(b"MIME-Version") > 256
+    q = qs_cls(long_headers, capture=True, timeout=5)
+    q.process()
+    assert q.results["type"] == "mso"
+    assert "exploit_eicar_test_file" in _rules_from_qs(q)
+
+
+def test_pdf_standard_rc4_and_aes_empty_password_decryption():
+    js_marker = b'app.beginPriv(); util.readFileIntoStream("/C/test", false);'
+    stream_marker = b"DECRYPTED_PDF_STREAM_PAYLOAD_MARKER"
+
+    for v, r, aes in ((1, 2, False), (2, 3, False), (4, 4, True)):
+        pdf = _build_encrypted_pdf_fixture(stream_marker, js_marker, version=v, revision=r, use_aes=aes)
+        q = qs_cls(pdf, capture=True, timeout=5)
+        q.process()
+        assert q.results.get("pdf_decrypted") is True
+        streams = q.results.get("streams") or {}
+        assert any(stream_marker in s for s in streams.values() if isinstance(s, bytes))
+        assert "pdf_exploit_CVE_2026_34621" in _rules_from_qs(q)
+
+    # Non-empty password fails decryption gracefully without crashing
+    locked_pdf = _build_encrypted_pdf_fixture(
+        stream_marker, js_marker, version=2, revision=3, use_aes=False, password="secret-only-password"
+    )
+    q_locked = qs_cls(locked_pdf, capture=True, timeout=5)
+    q_locked.process()
+    assert not q_locked.results.get("pdf_decrypted")
+    assert "pdf_exploit_CVE_2026_34621" not in _rules_from_qs(q_locked)
+
+
+def test_pdf_objstm_combined_view_detects_split_single_page_uri():
+    stm1_body = b"1 0 <</Count 1/Kids[2 0 R]/Type/Pages>>"
+    stm2_body = b"3 0 <</S/URI/URI(https://example.invalid/doc)>>"
+    pdf = (
+        b"%PDF-1.6\n"
+        b"10 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode >>\nstream\n"
+        + zlib.compress(stm1_body)
+        + b"\nendstream\nendobj\n"
+        b"11 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /FlateDecode >>\nstream\n"
+        + zlib.compress(stm2_body)
+        + b"\nendstream\nendobj\n"
+        b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+    q = qs_cls(pdf, capture=True, timeout=5)
+    q.process()
+    rules = _rules_from_qs(q)
+    assert "pdf_suspicious_single_page_url" in rules
+    assert "suspicious_embedded_external_link" in rules
+
+
+def test_zip_unix_symlink_traversal_detection_and_benign_negative():
+    # Malicious UNIX symlink pointing to parent traversal path is extracted into ZIP manifest stream
+    bad_buf = io.BytesIO()
+    with zipfile.ZipFile(bad_buf, "w") as zf:
+        zi = zipfile.ZipInfo("data/link")
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, b"../../../../tmp/target")
+        zf.writestr("data/link/note.txt", b"hello")
+    q_bad = qs_cls(bad_buf.getvalue(), capture=True, timeout=5)
+    q_bad.process()
+    manifest_bytes = b"".join(
+        v for k, v in (q_bad.results.get("streams") or {}).items() if "zip" in k and isinstance(v, bytes)
+    )
+    assert b"../../../../tmp/target" in manifest_bytes
+
+    # Benign relative intra-archive symlink must NOT trigger any warnings/exploits
+    ok_buf = io.BytesIO()
+    with zipfile.ZipFile(ok_buf, "w") as zf:
+        zi = zipfile.ZipInfo("latest.txt")
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, b"docs/v2/readme.txt")
+        zf.writestr("docs/v2/readme.txt", b"Release notes for version 2.")
+    q_ok = qs_cls(ok_buf.getvalue(), capture=False, timeout=5)
+    q_ok.process()
+    assert q_ok.results["rating"] == 0
+
+
+def test_lnk_metadata_inspector_whitespace_and_noncanonical_motw():
+    # Excessive leading whitespace padding in ARGS is extracted by the native LNK inspector
+    lnk_ws = _build_minimal_lnk(args_text=(" " * 120) + "--help")
+    q_ws = qs_cls(lnk_ws, capture=True, timeout=5)
+    q_ws.process()
+    lnk_meta = b"".join(
+        v for k, v in (q_ws.results.get("streams") or {}).items() if "lnk" in k and isinstance(v, bytes)
+    )
+    assert b"ARGS:" in lnk_meta and b"--help" in lnk_meta
+
+    # Trailing space in IDList leaf filename is surfaced in LNK metadata stream
+    lnk_motw = _build_minimal_lnk(idlist_leaf=b"invoice_doc ")
+    q_motw = qs_cls(lnk_motw, capture=True, timeout=5)
+    q_motw.process()
+    lnk_meta_motw = b"".join(
+        v for k, v in (q_motw.results.get("streams") or {}).items() if "lnk" in k and isinstance(v, bytes)
+    )
+    assert b"invoice_doc " in lnk_meta_motw
+
+    # Benign normal LNK must score 0
+    lnk_clean = _build_minimal_lnk(idlist_leaf=b"notes.txt", args_text="--readonly")
+    q_clean = qs_cls(lnk_clean, capture=False, timeout=5)
+    q_clean.process()
+    assert q_clean.results["rating"] == 0
+
+
+def test_community_cve_signatures_and_benign_negative_controls():
+    # Community PDF CVE-2026-34621 beginPriv variant
+    q_priv = qs_cls(
+        b'%PDF-1.7\n1 0 obj << /JS (app.beginPriv(); util.readFileIntoStream("/C/test", false);) >> endobj\n',
+        capture=False,
+        timeout=5,
+    )
+    q_priv.process()
+    assert "pdf_exploit_CVE_2026_34621" in _rules_from_qs(q_priv)
+
+    # Benign negative controls: clean PDF, EPS, EML, RTF must score 0
+    benign_samples = [
+        b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count 2 >> endobj\n%%EOF\n",
+        b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\nnewpath 0 0 moveto 10 10 lineto stroke showpage\n",
+        b"From: a@example.test\r\nTo: b@example.test\r\nSubject: Hello\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nHello world.\r\n",
+        b"{\\rtf1\\ansi Hello plain document text.}",
+        b'{\\rtf1\\ansi {\\field{\\*\\fldinst INCLUDEPICTURE "https://example.com/logo.png"}}}',
+    ]
+    for idx, doc in enumerate(benign_samples):
+        q = qs_cls(doc, capture=False, timeout=5)
+        q.process()
+        assert q.results["rating"] == 0, f"Benign sample {idx} triggered {_rules_from_qs(q)}"
+
+
+def test_review_hardening_regressions_lnk_mime_zip_pdf_and_outlook():
+    # 1. Normal Windows .lnk with ..\..\ RELPATH and BEEF0004 MFT ref 0x00200034 must NOT FP
+    flags = 0x01 | 0x08 | 0x80  # HasIDList | HasRelPath | IsUnicode
+    hdr = bytearray(76)
+    hdr[:20] = qm.LNK_MAGIC
+    struct.pack_into("<I", hdr, 20, flags)
+    # File ItemID 0x32 with BEEF0004 v9 containing MFT bytes 34 00 20 00 00 00 ("4 ") before offset 46
+    beef_ext = bytearray(46)
+    struct.pack_into("<HH", beef_ext, 0, 46 + 24, 9)
+    beef_ext[4:8] = b"\x04\x00\xef\xbe"
+    beef_ext[20:26] = b"\x34\x00\x20\x00\x00\x00"  # MFT ref bytes mimicking UTF-16 "4 "
+    beef_ext.extend("notepad.exe\x00".encode("utf-16-le"))
+    item_body = bytearray(12)
+    item_body[0] = 0x32
+    item_body.extend(b"notepad.exe\x00")
+    item_body.extend(beef_ext)
+    item = struct.pack("<H", len(item_body) + 2) + bytes(item_body)
+    idlist = item + b"\x00\x00"
+    rel_s = "..\\..\\Windows\\System32\\notepad.exe"
+    benign_lnk = (
+        bytes(hdr)
+        + struct.pack("<H", len(idlist))
+        + idlist
+        + struct.pack("<H", len(rel_s))
+        + rel_s.encode("utf-16-le")
+    )
+    q_lnk_ok = qs_cls(benign_lnk, capture=False, timeout=5)
+    q_lnk_ok.process()
+    assert q_lnk_ok.results["rating"] == 0, f"Benign LNK FP: {_rules_from_qs(q_lnk_ok)}"
+
+    # 2. ItemID type 0x36 (UTF-16LE name) with trailing space is extracted into LNK metadata
+    hdr36 = bytearray(76)
+    hdr36[:20] = qm.LNK_MAGIC
+    struct.pack_into("<I", hdr36, 20, 0x01 | 0x80)
+    ib36 = bytearray(12)
+    ib36[0] = 0x36
+    ib36.extend("payload.exe \x00".encode("utf-16-le"))
+    it36 = struct.pack("<H", len(ib36) + 2) + bytes(ib36)
+    idl36 = it36 + b"\x00\x00"
+    q_36 = qs_cls(bytes(hdr36) + struct.pack("<H", len(idl36)) + idl36, capture=True, timeout=5)
+    q_36.process()
+    lnk36_meta = b"".join(
+        v for k, v in (q_36.results.get("streams") or {}).items() if "lnk" in k and isinstance(v, bytes)
+    )
+    assert b"payload.exe " in lnk36_meta
+
+    # 3. Binary LNK or PS containing '\nMIME-Version: 1.0\n' must NOT be misclassified as 'mso'
+    lnk_mime_smuggle = _build_minimal_lnk(args_text=(" " * 100) + "--x") + b"\nMIME-Version: 1.0\n"
+    q_smug = qs_cls(lnk_mime_smuggle, capture=False, timeout=5)
+    q_smug.process()
+    assert q_smug.results["type"] == "data"
+
+    ps_mime_comment = b"%!PS-Adobe-3.0\n% MIME-Version: 1.0\n(%pipe%id) (r) file\n"
+    q_ps = qs_cls(ps_mime_comment, capture=False, timeout=5)
+    q_ps.process()
+    assert q_ps.results["type"] == "ps"
+
+    # 4. ZIP symlink edge cases: trailing '/', bare '..', and >260-char entry name extracted cleanly
+    sym_edge = io.BytesIO()
+    with zipfile.ZipFile(sym_edge, "w") as zf:
+        z1 = zipfile.ZipInfo("dir/link/")
+        z1.external_attr = (0o120777 << 16)
+        zf.writestr(z1, b"..")
+        z2 = zipfile.ZipInfo(("a" * 280) + "/sym")
+        z2.external_attr = (0o120777 << 16)
+        zf.writestr(z2, b"sub/..")
+    q_sym = qs_cls(sym_edge.getvalue(), capture=True, timeout=5)
+    q_sym.process()
+    sym_manifest = b"".join(
+        v for k, v in (q_sym.results.get("streams") or {}).items() if "zip" in k and isinstance(v, bytes)
+    )
+    assert b"sub/.." in sym_manifest
+
+    # 5. Nested subfolder CVE-2023-38831 archive spoof
+    spoof_buf = io.BytesIO()
+    with zipfile.ZipFile(spoof_buf, "w") as zf:
+        zf.writestr("folder/report.pdf /report.pdf .cmd", b"echo ok")
+    q_sp = qs_cls(spoof_buf.getvalue(), capture=False, timeout=5)
+    q_sp.process()
+    assert "exploit_cve_2023_38831_archive_spoof" in _rules_from_qs(q_sp)
+
+    # 6. Quoted-printable & Base64 HTML emails decode into inspectable streams
+    qp_eml = (
+        b"From: a@example.test\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n"
+        b"Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+        b'<img src=3D"\\\\192.0.2.1\\share\\img.png">\r\n'
+    )
+    q_qp = qs_cls(qp_eml, capture=True, timeout=5)
+    q_qp.process()
+    qp_streams = b"".join(v for v in (q_qp.results.get("streams") or {}).values() if isinstance(v, bytes))
+    assert b'src="\\\\192.0.2.1\\share\\img.png"' in qp_streams
+
+    b64_html = base64.encodebytes(b'<img src="\\\\192.0.2.1\\share\\img.png">')
+    b64_eml = (
+        b"From: a@example.test\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        + b64_html
+    )
+    q_b64 = qs_cls(b64_eml, capture=True, timeout=5)
+    q_b64.process()
+    b64_streams = b"".join(v for v in (q_b64.results.get("streams") or {}).values() if isinstance(v, bytes))
+    assert b'src="\\\\192.0.2.1\\share\\img.png"' in b64_streams
+
+    # 7. PDF /Encrypt literal /O containing '#41' and octal escapes must decrypt cleanly
+    o_lit_raw = b"#41" + (b"\xff" * 29)
+    pad_str = qm._PDF_ENCRYPT_PADDING
+    id0 = b"\x01" * 16
+    fkey = hashlib.md5(pad_str + o_lit_raw + struct.pack("<I", (-4) & 0xFFFFFFFF) + id0).digest()[:5]
+    u_val = qm._rc4(fkey, pad_str)
+    o_octal = b"".join(
+        b"#41" if idx == 0 else (b"" if idx in (1, 2) else f"\\{b:03o}".encode("ascii"))
+        for idx, b in enumerate(o_lit_raw)
+    )
+    stm_plain = b"hello_literal_encrypt"
+    obj_key = hashlib.md5(fkey + b"\x01\x00\x00\x00\x00").digest()[:10]
+    enc_stm = qm._rc4(obj_key, stm_plain)
+    pdf_lit = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(enc_stm)).encode("ascii")
+        + b" >>\nstream\n"
+        + enc_stm
+        + b"\nendstream\nendobj\n"
+        b"2 0 obj\n<< /Filter /Standard /V 1 /R 2 /P -4 /O ("
+        + o_octal
+        + b") /U <"
+        + u_val.hex().encode("ascii")
+        + b"> >>\nendobj\n"
+        b"trailer << /Root 1 0 R /Encrypt 2 0 R /ID [<"
+        + id0.hex().encode("ascii")
+        + b">] >>\n%%EOF\n"
+    )
+    q_lit = qs_cls(pdf_lit, capture=True, timeout=5)
+    q_lit.process()
+    assert q_lit.results.get("pdf_decrypted") is True
+    assert q_lit.results["streams"].get("root-pdf_1_0") == stm_plain
+
+    # 8. Unfiltered RC4 encrypted PDF respects max_total_bytes budget
+    big_ct = b"\x00" * (256 * 1024)
+    pdf_big = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(big_ct)).encode("ascii")
+        + b" >>\nstream\n"
+        + big_ct
+        + b"\nendstream\nendobj\n"
+        b"2 0 obj\n<< /Filter /Standard /V 1 /R 2 /P -4 /O <"
+        + o_lit_raw.hex().encode("ascii")
+        + b"> /U <"
+        + u_val.hex().encode("ascii")
+        + b"> >>\nendobj\n"
+        b"trailer << /Root 1 0 R /Encrypt 2 0 R /ID [<"
+        + id0.hex().encode("ascii")
+        + b">] >>\n%%EOF\n"
+    )
+    q_big = qs_cls(pdf_big, capture=True, max_total_bytes=2048, timeout=5)
+    q_big.process()
+    assert q_big.results.get("skip") == 1
+    assert len(q_big.results["streams"].get("root-pdf_1_0", b"")) <= 2048
+
+
 class _SimpleMonkeyPatch:
     def __init__(self):
         self._undo = []

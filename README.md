@@ -216,7 +216,8 @@ Returns a dictionary mapping `{filepath: qs.results, ...}`.
 - `debug` (`bool`, default `False`): Print debug trace messages during parsing.
 - `timeout` (`int`, default `0`): Maximum processing time in seconds (`0` for unlimited).
 - `password` (`str` or `Sequence[str]`, default `None`): Password(s) to try when decrypting password-protected Office documents, ZIP archives (`ZipCrypto` & `WZ_AES`), and custom-key CaRT containers (tried before the built-in default password lists).
-- `exploityara`, `execyara`, `pdfyara` (`str`, default `None`): Custom paths to override the bundled YARA rule files.
+- `exploityara`, `execyara`, `pdfyara` (`str`, default `None`): Custom paths to override individual YARA rule files.
+- `rules_dir` (`str` or `Path`, default `None`): Directory containing `quicksand_{exploits,exe,pdf}.yara` (takes precedence over `QUICKSAND_RULES_DIR`, installed rule packs, synced feeds, and bundled rules).
 
 ---
 
@@ -234,6 +235,23 @@ To prevent double-counting when the same content appears in both a raw stream an
 | `3` | `high risk of exploit` | Confirmed exploit with `score >= 10`, multiple distinct exploits (`exploit >= 2`), or executable paired with exploit/high warning score |
 
 For live interactive scanning, REST API access, and MCP server integration, visit [malwaretracker.com](https://malwaretracker.com/) ([API & MCP docs](https://malwaretracker.com/api.html)).
+
+---
+
+## Signature Feeds & Licensing
+
+- **Engine License:** MIT ([LICENSE](LICENSE))
+- **Community YARA Signatures:** Detection Rule License 1.1 (DRL 1.1) ([RULES_LICENSE.md](RULES_LICENSE.md))
+- **Pro Signature Feed (`malwaretracker.com`):** Paying subscribers receive newly authored exploit & malware signatures 60 days ahead of the open-source repository via `quicksand --update-rules` (`--update`) or the private `quicksand-rules-pro` wheel. See [docs/RULES_FEED.md](docs/RULES_FEED.md) for setup and feed architecture details.
+
+```bash
+# Sync Pro signatures from api.malwaretracker.com
+export MALWARETRACKER_API_KEY="mt_live_..."
+quicksand --update-rules
+
+# Inspect active signature paths, sources, and SHA-256 digests
+quicksand --rules-info
+```
 
 ---
 

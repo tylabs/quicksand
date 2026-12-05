@@ -2,6 +2,8 @@
 
 from .quicksand import (
     BytesDump,
+    get_default_rules_cache_dir,
+    get_rules_info,
     keys_string,
     main,
     process_directory,
@@ -9,6 +11,7 @@ from .quicksand import (
     quicksand,
     save_streams,
     txt_out,
+    update_rules,
 )
 
 __version__ = quicksand.__version__
@@ -21,5 +24,8 @@ __all__ = [
     "save_streams",
     "process_file",
     "process_directory",
+    "get_default_rules_cache_dir",
+    "get_rules_info",
+    "update_rules",
     "__version__",
 ]

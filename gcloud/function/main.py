@@ -3,10 +3,11 @@ QuickSand GCP Cloud Run Function - Combined Service
 Copyright (c) 2025-2026 Tyler McLellan / @tylabs
 Website: https://tylabs.com
 
-This service combines three QuickSand services into one:
+This service combines four QuickSand services into one:
 1. File Signing Service - Generates signed URLs for secure file uploads (/upload)
 2. Analysis Service - Processes files using the QuickSand engine (/analyze)
 3. Search Service - Searches for previously analyzed files (/search)
+4. Signature Feed Service - Serves gated YARA rule feeds (/rules/manifest, /rules/file/<name>)
 
 Environment Variables:
 - QS_BUCKET: The GCS bucket name for storing uploaded files and reports
@@ -16,12 +17,20 @@ Environment Variables:
 - QS_REQUIRE_AUTH: Require auth outside Cloud Run ("1" default; ignored when K_SERVICE is set)
 - QS_HMAC_SECRET: Optional local-dev-only HMAC secret (disabled whenever K_SERVICE is set)
 - QS_HARD_TIMEOUT_SEC: Hard subprocess wall-clock timeout in seconds (default: 25)
+- QS_RULES_BUCKET: Optional GCS bucket for live/feed YARA rules (defaults to QS_BUCKET)
+- QS_RULES_PREFIX: Optional GCS prefix for live analyzer rules (e.g. "rules/saas")
+- QS_RULES_TTL_SEC: Refresh interval in seconds for live GCS rules (default: 300)
+- QS_FEED_PREFIX: Base GCS prefix for downloadable rule feeds (default: "rules")
+- QS_FEED_KEYS_BLOB: GCS object path for hashed customer feed API keys (default: "config/feed_keys.json")
+- QS_FEED_FIRESTORE_COLLECTION: Optional Firestore collection name for feed API keys
+- QS_FEED_KEYS_JSON: Optional inline JSON map of sha256(api_key) -> key metadata (Secret Manager / dev)
+- QS_FEED_WATERMARK_SECRET: Optional HMAC secret for deterministic per-customer Pro rule watermarks
 
 Function Entry Point:
 - quicksand_combined (or main)
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
@@ -30,7 +39,10 @@ import multiprocessing as mp
 import os
 import queue
 import re
+import shutil
 import sys
+import tempfile
+import threading
 import time
 import traceback
 import urllib.parse
@@ -128,7 +140,24 @@ except ImportError:
 # --- Constants & Regexes ---
 VALID_OIDC_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 RE_K_SERVICE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-ALLOWED_SERVICE_PATHS = ("", "/upload", "/analyze", "/search", "/health")
+ALLOWED_SERVICE_PATHS = (
+    "",
+    "/upload",
+    "/analyze",
+    "/search",
+    "/health",
+    "/rules/manifest",
+    "/rules/file",
+)
+ALLOWED_RULE_FILENAMES = (
+    "quicksand_exploits.yara",
+    "quicksand_exe.yara",
+    "quicksand_pdf.yara",
+)
+DOWNLOADABLE_FEED_TIERS = ("community", "pro")
+RE_CUSTOMER_ID = re.compile(r"^[a-zA-Z0-9._:@-]{1,128}$")
+MAX_FEED_KEY_CACHE_TTL_SEC = 60.0
+MAX_FEED_BUNDLE_CACHE_TTL_SEC = 60.0
 
 RE_SHA256 = re.compile(r"^[a-f0-9]{64}$")
 RE_SHA512 = re.compile(r"^[a-f0-9]{128}$")
@@ -312,7 +341,12 @@ def _is_allowed_audience(aud) -> bool:
 
     if norm_full == origin or norm_full in allowed_full_urls:
         return True
-    return norm_path in ALLOWED_SERVICE_PATHS
+    if norm_path in ALLOWED_SERVICE_PATHS:
+        return True
+    if norm_path.startswith("/rules/file/"):
+        fname = norm_path[len("/rules/file/") :]
+        return fname in ALLOWED_RULE_FILENAMES
+    return False
 
 
 def _is_authorized_service_account(claims: dict) -> bool:
@@ -527,6 +561,7 @@ def _analysis_worker(
     sha1: str,
     sha256: str,
     sha512: str,
+    rules_dir=None,
 ) -> None:
     """Isolated child-process entrypoint executing QuickSand parsing and YARA matching."""
     try:
@@ -538,14 +573,17 @@ def _analysis_worker(
         except Exception:
             pass
 
-        qs = quicksand(
-            data,
+        qs_kwargs = dict(
             timeout=inner_timeout,
             strings=True,
             capture=False,
             password=password,
             max_total_bytes=max_total_bytes,
         )
+        if rules_dir:
+            qs_kwargs["rules_dir"] = rules_dir
+
+        qs = quicksand(data, **qs_kwargs)
         qs.process()
 
         qs.results["filename"] = filename
@@ -581,6 +619,7 @@ def run_quicksand_isolated(
     hard_timeout_sec=None,
     max_total_bytes: int = 64 * 1024 * 1024,
     worker_fn=None,
+    rules_dir=None,
 ) -> tuple:
     """Execute QuickSand analysis in an isolated child process with a hard wall-clock timeout.
 
@@ -601,6 +640,7 @@ def run_quicksand_isolated(
     ctx = _get_mp_context()
     out_queue = ctx.Queue(maxsize=1)
     target_fn = worker_fn or _analysis_worker
+    proc_kwargs = {"rules_dir": rules_dir} if (worker_fn is None and rules_dir) else {}
     proc = ctx.Process(
         target=target_fn,
         args=(
@@ -616,6 +656,7 @@ def run_quicksand_isolated(
             sha256,
             sha512,
         ),
+        kwargs=proc_kwargs,
         daemon=True,
     )
 
@@ -836,6 +877,413 @@ def get_report(hash_value: str):
     return raw_text
 
 
+# --- Live GCS Rules Loader & Gated Signature Feed Helpers ---
+
+_live_rules_lock = threading.Lock()
+_live_rules_state = {
+    "last_checked": None,
+    "version": None,
+    "rules_dir": None,
+}
+_feed_keys_lock = threading.Lock()
+_feed_keys_cache = {
+    "loaded_at": None,
+    "keys": {},
+}
+_feed_bundle_lock = threading.Lock()
+_feed_bundle_cache = {}
+_firestore_client = None
+
+
+def _get_rules_bucket_name() -> str:
+    return (os.environ.get("QS_RULES_BUCKET") or qs_bucket_name or "").strip()
+
+
+def _parse_iso_utc(raw_ts: str):
+    """Parse an ISO-8601 UTC timestamp into a timezone-aware datetime, or None."""
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    text = raw_ts.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _get_live_rules_dir(force_refresh: bool = False):
+    """Synchronize live analyzer YARA rules from GCS when ``QS_RULES_PREFIX`` is configured.
+
+    Validates SHA-256 checksums and ``yara.compile()`` before atomically swapping files.
+    Falls back cleanly to the last-known-good live directory (or ``None`` for bundled rules).
+    """
+    prefix = (os.environ.get("QS_RULES_PREFIX") or "").strip().strip("/")
+    bucket_name = _get_rules_bucket_name()
+    if not prefix or not bucket_name or storage_client is None:
+        return None
+
+    try:
+        ttl_sec = max(5.0, float(os.environ.get("QS_RULES_TTL_SEC", "300")))
+    except ValueError:
+        ttl_sec = 300.0
+
+    now = time.monotonic()
+    with _live_rules_lock:
+        if (
+            not force_refresh
+            and _live_rules_state["rules_dir"]
+            and _live_rules_state["last_checked"] is not None
+            and (now - _live_rules_state["last_checked"]) < ttl_sec
+        ):
+            return _live_rules_state["rules_dir"]
+
+        try:
+            import yara as _yara
+        except ImportError:
+            return _live_rules_state["rules_dir"]
+
+        target_dir = os.environ.get("QS_LIVE_RULES_DIR") or os.path.join(
+            tempfile.gettempdir(), "quicksand_live_rules"
+        )
+        os.makedirs(target_dir, exist_ok=True)
+        staging_dir = None
+        try:
+            bucket = storage_client.bucket(bucket_name)
+            manifest_raw = bucket.blob(f"{prefix}/manifest.json").download_as_bytes().decode("utf-8")
+            manifest = json.loads(manifest_raw)
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+                raise ValueError("Live rules manifest missing 'files' map")
+
+            version = str(manifest.get("version") or "")
+            if (
+                not force_refresh
+                and version
+                and version == _live_rules_state["version"]
+                and _live_rules_state["rules_dir"]
+                and all(
+                    os.path.isfile(os.path.join(_live_rules_state["rules_dir"], fn))
+                    for fn in ALLOWED_RULE_FILENAMES
+                )
+            ):
+                _live_rules_state["last_checked"] = now
+                return _live_rules_state["rules_dir"]
+
+            staging_dir = tempfile.mkdtemp(prefix=".qs_live_", dir=target_dir)
+            staged = {}
+            for fname in ALLOWED_RULE_FILENAMES:
+                fmeta = manifest["files"].get(fname)
+                if not isinstance(fmeta, dict):
+                    raise ValueError(f"Live rules manifest missing {fname}")
+                expected_sha = str(fmeta.get("sha256") or "").strip().lower()
+                if not RE_SHA256.fullmatch(expected_sha):
+                    raise ValueError(f"Invalid SHA-256 in live manifest for {fname}")
+
+                blob_bytes = bucket.blob(f"{prefix}/{fname}").download_as_bytes()
+                actual_sha = hashlib.sha256(blob_bytes).hexdigest()
+                if not hmac.compare_digest(actual_sha, expected_sha):
+                    raise ValueError(f"SHA-256 mismatch for live rule file {fname}")
+
+                staged_path = os.path.join(staging_dir, fname)
+                with open(staged_path, "wb") as fh:
+                    fh.write(blob_bytes)
+                _yara.compile(filepath=staged_path)
+                staged[fname] = staged_path
+
+            staged_manifest = os.path.join(staging_dir, "manifest.json")
+            with open(staged_manifest, "w", encoding="utf-8") as fh:
+                fh.write(manifest_raw)
+
+            for fname, staged_path in staged.items():
+                os.replace(staged_path, os.path.join(target_dir, fname))
+            os.replace(staged_manifest, os.path.join(target_dir, "manifest.json"))
+
+            _live_rules_state["version"] = version or actual_sha
+            _live_rules_state["rules_dir"] = target_dir
+            _live_rules_state["last_checked"] = now
+            print(f"Live GCS rules loaded: prefix={prefix} version={_live_rules_state['version']}")
+            return target_dir
+        except Exception as exc:
+            print(f"Warning: Failed refreshing live GCS rules ({prefix}): {exc}")
+            _live_rules_state["last_checked"] = now
+            return _live_rules_state["rules_dir"]
+        finally:
+            if staging_dir:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _lookup_feed_key_firestore(key_hash: str):
+    """Optionally look up a hashed API key in Firestore when configured."""
+    global _firestore_client
+    collection = (os.environ.get("QS_FEED_FIRESTORE_COLLECTION") or "").strip()
+    if not collection:
+        return None
+    try:
+        if _firestore_client is None:
+            from google.cloud import firestore as _gcs_firestore
+
+            _firestore_client = _gcs_firestore.Client(project=project_id or None)
+        doc = _firestore_client.collection(collection).document(key_hash).get()
+        if getattr(doc, "exists", False):
+            data = doc.to_dict()
+            return data if isinstance(data, dict) else None
+    except Exception as exc:
+        print(f"Warning: Firestore feed key lookup failed: {exc}")
+    return None
+
+
+def _load_feed_keys_map() -> dict:
+    """Load hashed API key registry from inline env JSON and/or GCS blob (cached 60s)."""
+    keys = {}
+
+    inline_raw = (os.environ.get("QS_FEED_KEYS_JSON") or "").strip()
+    if inline_raw:
+        try:
+            parsed = json.loads(inline_raw)
+            if isinstance(parsed, dict):
+                keys.update({str(k).strip().lower(): v for k, v in parsed.items() if isinstance(v, dict)})
+        except Exception as exc:
+            print(f"Warning: Invalid QS_FEED_KEYS_JSON: {exc}")
+
+    blob_path = (os.environ.get("QS_FEED_KEYS_BLOB") or "").strip()
+    bucket_name = _get_rules_bucket_name()
+    if blob_path and bucket_name and storage_client is not None:
+        now = time.monotonic()
+        with _feed_keys_lock:
+            if (
+                _feed_keys_cache["loaded_at"] is None
+                or (now - _feed_keys_cache["loaded_at"]) >= MAX_FEED_KEY_CACHE_TTL_SEC
+            ):
+                try:
+                    bucket = storage_client.bucket(bucket_name)
+                    raw = bucket.blob(blob_path).download_as_bytes().decode("utf-8")
+                    parsed_gcs = json.loads(raw)
+                    if isinstance(parsed_gcs, dict):
+                        _feed_keys_cache["keys"] = {
+                            str(k).strip().lower(): v
+                            for k, v in parsed_gcs.items()
+                            if isinstance(v, dict)
+                        }
+                    _feed_keys_cache["loaded_at"] = now
+                except Exception as exc:
+                    if "Not Found" not in str(exc):
+                        print(f"Warning: Failed reading feed keys blob {blob_path}: {exc}")
+                    _feed_keys_cache["loaded_at"] = now
+            keys.update(_feed_keys_cache["keys"])
+
+    return keys
+
+
+def _extract_customer_api_key(req) -> str:
+    """Extract a direct customer API key from ``X-API-Key`` or non-JWT ``Authorization: Bearer``."""
+    x_key = (req.headers.get("X-API-Key") or "").strip()
+    if x_key:
+        return x_key
+    auth_header = (req.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        # OIDC JWTs have three dot-separated segments; customer API keys are opaque tokens (e.g. qs_live_...)
+        if token and token.count(".") != 2:
+            return token
+    return ""
+
+
+def verify_feed_auth(req) -> tuple:
+    """Authenticate a signature-feed request via OIDC proxy OR direct customer API key.
+
+    Returns:
+        (authorized, status_code, error_message, context_dict)
+        where context_dict contains ``auth_mode``, ``customer_id``, and ``tier``.
+    """
+    if not _is_auth_required():
+        req_tier = (req.headers.get("X-QS-Feed-Tier") or req.args.get("tier") or "pro").strip().lower()
+        if req_tier not in DOWNLOADABLE_FEED_TIERS:
+            req_tier = "pro"
+        return True, 200, "", {"auth_mode": "dev_disabled", "customer_id": "local-dev", "tier": req_tier}
+
+    # 1. Try direct customer API key first when X-API-Key or non-JWT Bearer token is provided
+    api_key = _extract_customer_api_key(req)
+    if api_key:
+        if len(api_key) > 512 or RE_CONTROL_CHARS.search(api_key):
+            return False, 401, "Invalid API key format", {}
+        key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        record = _lookup_feed_key_firestore(key_hash)
+        if record is None:
+            record = _load_feed_keys_map().get(key_hash)
+        if not isinstance(record, dict):
+            return False, 401, "Invalid or unknown API key", {}
+
+        status_val = str(record.get("status") or "active").strip().lower()
+        if status_val != "active":
+            return False, 403, f"Subscription is not active ({status_val})", {}
+
+        expires_raw = record.get("expires_at")
+        if expires_raw:
+            exp_dt = _parse_iso_utc(str(expires_raw))
+            if exp_dt is None or datetime.now(timezone.utc) >= exp_dt:
+                return False, 403, "Subscription API key has expired", {}
+
+        tier = str(record.get("tier") or "pro").strip().lower()
+        if tier not in DOWNLOADABLE_FEED_TIERS:
+            return False, 403, "API key is not entitled to a downloadable feed tier", {}
+
+        raw_cid = str(record.get("customer_id") or key_hash[:12]).strip()
+        customer_id = raw_cid if RE_CUSTOMER_ID.fullmatch(raw_cid) else key_hash[:12]
+        return True, 200, "", {"auth_mode": "api_key", "customer_id": customer_id, "tier": tier}
+
+    # 2. Fall back to strict OIDC service-account (or local-dev HMAC) proxy auth from malwaretracker.com
+    ok, status_code, err_msg = verify_request_auth(req)
+    if not ok:
+        return False, status_code, err_msg, {}
+
+    raw_cid = (req.headers.get("X-QS-Customer-Id") or "oidc-proxy").strip()
+    customer_id = raw_cid if RE_CUSTOMER_ID.fullmatch(raw_cid) else "oidc-proxy"
+    req_tier = (req.headers.get("X-QS-Feed-Tier") or req.args.get("tier") or "pro").strip().lower()
+    if req_tier not in DOWNLOADABLE_FEED_TIERS:
+        return False, 400, "Invalid feed tier (must be 'community' or 'pro')", {}
+
+    return True, 200, "", {"auth_mode": "oidc", "customer_id": customer_id, "tier": req_tier}
+
+
+def _compute_license_tag(customer_id: str, version: str) -> str:
+    """Compute a deterministic, non-PII license fingerprint for Pro signature watermarking."""
+    secret = (os.environ.get("QS_FEED_WATERMARK_SECRET") or "").encode("utf-8")
+    msg = f"{customer_id}:{version}".encode("utf-8")
+    if secret:
+        return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:16]
+    return hashlib.sha256(msg).hexdigest()[:16]
+
+
+def _apply_feed_watermark(content: bytes, *, tier: str, version: str, customer_id: str) -> bytes:
+    """Prepend a deterministic commercial license watermark header for Pro feed downloads."""
+    if tier != "pro":
+        return content
+    lic_tag = _compute_license_tag(customer_id, version)
+    banner = (
+        f"/* QuickSand Pro Signature Feed | version={version} | tier=pro | "
+        f"lic={lic_tag} | Commercial Subscription License - Do Not Redistribute */\n"
+    ).encode("utf-8")
+    return banner + content
+
+
+def _load_feed_channel_bundle(tier: str):
+    """Fetch and cache the manifest + 3 raw YARA files for a downloadable feed channel from GCS."""
+    if tier not in DOWNLOADABLE_FEED_TIERS:
+        raise ValueError(f"Unsupported downloadable tier: {tier!r}")
+    bucket_name = _get_rules_bucket_name()
+    if not bucket_name or storage_client is None:
+        raise RuntimeError("Rules storage bucket is not configured")
+
+    feed_prefix = (os.environ.get("QS_FEED_PREFIX") or "rules").strip().strip("/")
+    channel_prefix = f"{feed_prefix}/{tier}" if feed_prefix else tier
+    now = time.monotonic()
+
+    with _feed_bundle_lock:
+        cached = _feed_bundle_cache.get(channel_prefix)
+        if cached and (now - cached["loaded_at"]) < MAX_FEED_BUNDLE_CACHE_TTL_SEC:
+            return cached["manifest"], cached["files"]
+
+    bucket = storage_client.bucket(bucket_name)
+    manifest_raw = bucket.blob(f"{channel_prefix}/manifest.json").download_as_bytes().decode("utf-8")
+    manifest = json.loads(manifest_raw)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise ValueError("Stored feed manifest is malformed")
+
+    files_bytes = {}
+    for fname in ALLOWED_RULE_FILENAMES:
+        raw_bytes = bucket.blob(f"{channel_prefix}/{fname}").download_as_bytes()
+        expected_sha = str((manifest["files"].get(fname) or {}).get("sha256") or "").strip().lower()
+        if RE_SHA256.fullmatch(expected_sha):
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if not hmac.compare_digest(actual_sha, expected_sha):
+                raise ValueError(f"Stored GCS rule file {fname} failed integrity check")
+        files_bytes[fname] = raw_bytes
+
+    with _feed_bundle_lock:
+        _feed_bundle_cache[channel_prefix] = {
+            "loaded_at": now,
+            "manifest": manifest,
+            "files": files_bytes,
+        }
+    return manifest, files_bytes
+
+
+def handle_rules_manifest(request, auth_ctx: dict):
+    """Serve customer-scoped signature feed manifest with matching watermarked SHA-256 digests."""
+    tier = auth_ctx["tier"]
+    customer_id = auth_ctx["customer_id"]
+    try:
+        base_manifest, base_files = _load_feed_channel_bundle(tier)
+    except Exception as exc:
+        print(f"Error loading feed manifest for tier={tier}: {exc}")
+        return _json_response({"error": "Signature feed unavailable"}, 503)
+
+    version = str(base_manifest.get("version") or "unknown")
+    lic_tag = _compute_license_tag(customer_id, version) if tier == "pro" else "community"
+    etag = f'"{tier}-{version}-{lic_tag}"'
+
+    inm = (request.headers.get("If-None-Match") or "").strip()
+    if inm and inm == etag:
+        resp = Response(status=304)
+        resp.headers.extend(get_cors_headers())
+        resp.headers["ETag"] = etag
+        return resp, 304
+
+    files_out = {}
+    for fname in ALLOWED_RULE_FILENAMES:
+        wm_bytes = _apply_feed_watermark(
+            base_files[fname], tier=tier, version=version, customer_id=customer_id
+        )
+        base_entry = base_manifest.get("files", {}).get(fname, {})
+        files_out[fname] = {
+            "sha256": hashlib.sha256(wm_bytes).hexdigest(),
+            "size": len(wm_bytes),
+            "rule_count": base_entry.get("rule_count"),
+            "url": f"file/{fname}",
+        }
+
+    payload = {
+        "version": version,
+        "tier": tier,
+        "built_at": base_manifest.get("built_at"),
+        "rule_counts": base_manifest.get("rule_counts"),
+        "license": base_manifest.get("license"),
+        "files": files_out,
+    }
+    return _json_response(payload, 200, extra_headers={"ETag": etag, "Cache-Control": "private, max-age=60"})
+
+
+def handle_rules_file(request, filename: str, auth_ctx: dict):
+    """Serve an individual watermarked YARA rule file from the entitled feed channel."""
+    if filename not in ALLOWED_RULE_FILENAMES:
+        return _json_response({"error": "Invalid rule filename"}, 400)
+
+    tier = auth_ctx["tier"]
+    customer_id = auth_ctx["customer_id"]
+    try:
+        base_manifest, base_files = _load_feed_channel_bundle(tier)
+    except Exception as exc:
+        print(f"Error loading feed file {filename} for tier={tier}: {exc}")
+        return _json_response({"error": "Signature feed unavailable"}, 503)
+
+    version = str(base_manifest.get("version") or "unknown")
+    wm_bytes = _apply_feed_watermark(
+        base_files[filename], tier=tier, version=version, customer_id=customer_id
+    )
+    digest = hashlib.sha256(wm_bytes).hexdigest()
+
+    resp = Response(wm_bytes, mimetype="text/plain; charset=utf-8")
+    resp.headers.extend(get_cors_headers())
+    resp.headers["X-QS-SHA256"] = digest
+    resp.headers["X-QS-Feed-Version"] = version
+    resp.headers["X-QS-Feed-Tier"] = tier
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp, 200
+
+
 # --- CORS & Error Response Helpers ---
 
 def get_cors_headers():
@@ -843,7 +1291,8 @@ def get_cors_headers():
         "Access-Control-Allow-Origin": qs_cors_origin,
         "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
         "Access-Control-Allow-Headers": (
-            "Content-Type, Authorization, X-Forwarded-For, X-QS-Timestamp, X-QS-Signature, "
+            "Content-Type, Authorization, X-API-Key, X-QS-Customer-Id, X-QS-Feed-Tier, "
+            "If-None-Match, X-Forwarded-For, X-QS-Timestamp, X-QS-Signature, "
             "X-Goog-Meta-IP, X-Goog-Meta-Original-Filename, X-Goog-Content-Length-Range"
         ),
         "Access-Control-Max-Age": "3600",
@@ -868,6 +1317,8 @@ def quicksand_combined(request):
     - /upload -> File signing service
     - /analyze -> Analysis service
     - /search -> Search service
+    - /rules/manifest -> Gated signature feed manifest (API key or OIDC proxy)
+    - /rules/file/<name> -> Gated signature feed file download (API key or OIDC proxy)
     - /health -> Health check endpoint
     """
     if request.method == "OPTIONS":
@@ -877,6 +1328,16 @@ def quicksand_combined(request):
 
     if path == "health":
         return _json_response({"status": "ok", "service": "quicksand-combined"}, 200)
+
+    if path == "rules/manifest" or path.startswith("rules/file/"):
+        authorized, auth_status, auth_msg, auth_ctx = verify_feed_auth(request)
+        if not authorized:
+            extra = {"WWW-Authenticate": "Bearer"} if auth_status == 401 else None
+            return _json_response({"error": auth_msg}, auth_status, extra_headers=extra)
+        if path == "rules/manifest":
+            return handle_rules_manifest(request, auth_ctx)
+        rule_name = path[len("rules/file/") :]
+        return handle_rules_file(request, rule_name, auth_ctx)
 
     authorized, auth_status, auth_msg = verify_request_auth(request)
     if not authorized:
@@ -891,7 +1352,7 @@ def quicksand_combined(request):
         return handle_search(request)
     else:
         return _json_response(
-            {"error": "Invalid path. Use /upload, /analyze, /search, or /health"},
+            {"error": "Invalid path. Use /upload, /analyze, /search, /rules/manifest, or /health"},
             400,
         )
 
@@ -1039,9 +1500,9 @@ def handle_analyze(request):
         else:
             print(f"check_report_recent was true, but get_report failed for {sha256}, proceeding to re-run analysis.")
 
+    live_rules_dir = _get_live_rules_dir()
     print(f"{time.time()} qs isolated subprocess start for {sha256}")
-    status, rt, encrypted_unreadable = run_quicksand_isolated(
-        data,
+    iso_kwargs = dict(
         password=password,
         filename=filename,
         file_uuid=file_uuid,
@@ -1051,6 +1512,9 @@ def handle_analyze(request):
         sha512=sha512,
         max_total_bytes=64 * 1024 * 1024,
     )
+    if live_rules_dir:
+        iso_kwargs["rules_dir"] = live_rules_dir
+    status, rt, encrypted_unreadable = run_quicksand_isolated(data, **iso_kwargs)
     print(f"{time.time()} qs isolated subprocess end status={status}")
 
     if status == "timeout":

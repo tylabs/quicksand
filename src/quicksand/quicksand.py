@@ -27,19 +27,26 @@ import base64
 import binascii
 import bz2
 import datetime
+import email
 import hashlib
 import hmac
 import itertools
 import json
 import os
 import re
+import shutil
 import signal
+import ssl
 import string
 import struct
 import sys
+import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -84,6 +91,29 @@ MAX_YARA_STRING_PREVIEW = 256                    # Max raw bytes rendered per ma
 MAX_PDF_STRUCTURE_TOKENS = 8192                  # Max PDF object/trailer tokens appended to structure string
 MAX_FAILED_ZIP_KDF_ENTRIES = 4                   # Max encrypted ZIP entries brute-forced when no password matches
 MAX_VBA_PROBES = 64                              # Max MS-OVBA container signature probes per stream
+MAX_PDF_DECRYPT_STRINGS = 128                    # Max encrypted PDF /JS strings decrypted per document
+MAX_LNK_IDLIST_ITEMS = 64                        # Max MS-SHLLINK ItemID entries inspected per LNK
+MAX_ZIP_SYMLINK_TARGET = 4096                    # Max symlink target bytes read from a ZIP S_IFLNK entry
+
+# =====================================================================
+# Signature Feed & Rule Resolution Configuration
+# =====================================================================
+
+ALLOWED_RULE_FILENAMES: Tuple[str, ...] = (
+    "quicksand_exploits.yara",
+    "quicksand_exe.yara",
+    "quicksand_pdf.yara",
+)
+OPTIONAL_FEED_RULE_FILENAMES: Tuple[str, ...] = (
+    "quicksand_ai_safety.yara",
+)
+DEFAULT_FEED_URL = "https://api.malwaretracker.com/v1/rules"
+RULES_ENTRY_POINT_GROUP = "quicksand.rules"
+MAX_RULE_FILE_BYTES = 32 * 1024 * 1024           # 32 MB safety cap per downloaded YARA file
+MAX_MANIFEST_BYTES = 512 * 1024                  # 512 KB safety cap for feed manifest.json
+FEED_REQUEST_TIMEOUT_SEC = 30
+_RE_SHA256_HEX = re.compile(r"^[a-f0-9]{64}$")
+_RE_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 # =====================================================================
@@ -107,6 +137,8 @@ RE_RTF_HEADER = re.compile(rb"\\\\rt", re.IGNORECASE)
 RE_PDF_HEADER = re.compile(rb"%PDF", re.IGNORECASE)
 RE_XDP_HEADER = re.compile(rb"ns\.adobe\.com/xdp", re.IGNORECASE)
 RE_MIME_HEADER = re.compile(rb"MIME-Version", re.IGNORECASE)
+RE_MIME_HEADER_LINE = re.compile(rb"(?:^|\r?\n)MIME-Version\s*:", re.IGNORECASE)
+RE_MIME_CONTENT_TYPE = re.compile(rb"(?:^|\r?\n)Content-Type\s*:\s*multipart/", re.IGNORECASE)
 RE_XML_HEADER = re.compile(rb"xml", re.IGNORECASE)
 
 RE_PDF_STRUCTURE = re.compile(
@@ -136,6 +168,7 @@ RE_PS_HEX_STRING = re.compile(rb"<([0-9a-fA-F\x0a\x0d\x20\x09]{32,})>")
 RE_PS_HEX_RUN = re.compile(rb"[0-9a-fA-F\x0a\x0d\x20\x09]{64,}")
 CAB_MAGIC = b"MSCF\x00\x00\x00\x00"
 GZIP_MAGIC = b"\x1f\x8b\x08"
+LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46"
 
 
 class _QuickSandTimeout(Exception):
@@ -1955,6 +1988,366 @@ def decode_pdf_stream(
     return curr
 
 
+# ISO 32000-1 §7.6.3.3 standard 32-byte PDF encryption password padding string
+_PDF_ENCRYPT_PADDING = (
+    b"\x28\xbf\x4e\x5e\x4e\x75\x8a\x41\x64\x00\x4e\x56\xff\xfa\x01\x08"
+    b"\x2e\x2e\x00\xb6\xd0\x68\x3e\x80\x2f\x0c\xa9\xfe\x64\x53\x69\x7a"
+)
+
+RE_PDF_ENCRYPT_REF = re.compile(rb"/Encrypt\s+(\d{1,7})\s+(\d{1,5})\s+R\b")
+RE_PDF_ID_ARRAY = re.compile(rb"/ID\s*\[\s*(<[0-9a-fA-F\s]{2,128}>|\((?:\\.|[^\\)]){1,64}\))")
+RE_PDF_JS_STR_KEY = re.compile(rb"/JS\s*(?=[(<])")
+
+
+def _parse_pdf_string_token(buf: bytes, start: int, max_len: int = 262144) -> Tuple[Optional[bytes], int]:
+    """Parse a PDF hex ``<...>`` or literal ``(...)`` string starting at ``start``.
+
+    Returns ``(decoded_bytes, end_offset)`` or ``(None, start)`` on malformed input.
+    """
+    n = len(buf)
+    pos = start
+    while pos < n and buf[pos] in (0x20, 0x09, 0x0A, 0x0D, 0x0C, 0x00):
+        pos += 1
+    if pos >= n:
+        return None, start
+
+    if buf[pos] == 0x3C:  # '<' hex string (not '<<')
+        if pos + 1 < n and buf[pos + 1] == 0x3C:
+            return None, start
+        end = buf.find(b">", pos + 1, min(n, pos + 1 + max_len * 2 + 64))
+        if end == -1:
+            return None, start
+        hex_raw = re.sub(rb"[^0-9a-fA-F]", b"", buf[pos + 1 : end])
+        if len(hex_raw) % 2 == 1:
+            hex_raw += b"0"
+        try:
+            return bytes.fromhex(hex_raw.decode("ascii"))[:max_len], end + 1
+        except Exception:
+            return None, start
+
+    if buf[pos] == 0x28:  # '(' literal string with balanced parens & backslash escapes
+        pos += 1
+        depth = 1
+        out = bytearray()
+        limit = min(n, pos + max_len * 4 + 16)
+        while pos < limit and depth > 0:
+            b = buf[pos]
+            if b == 0x5C:  # '\\'
+                pos += 1
+                if pos >= limit:
+                    break
+                esc = buf[pos]
+                if esc == 0x6E:  # \n
+                    out.append(0x0A)
+                    pos += 1
+                elif esc == 0x72:  # \r
+                    out.append(0x0D)
+                    pos += 1
+                elif esc == 0x74:  # \t
+                    out.append(0x09)
+                    pos += 1
+                elif esc == 0x62:  # \b
+                    out.append(0x08)
+                    pos += 1
+                elif esc == 0x66:  # \f
+                    out.append(0x0C)
+                    pos += 1
+                elif esc in (0x28, 0x29, 0x5C):
+                    out.append(esc)
+                    pos += 1
+                elif esc == 0x0D:
+                    pos += 1
+                    if pos < limit and buf[pos] == 0x0A:
+                        pos += 1
+                elif esc == 0x0A:
+                    pos += 1
+                elif 0x30 <= esc <= 0x37:  # 1-3 octal digits
+                    oct_val = esc - 0x30
+                    pos += 1
+                    for _ in range(2):
+                        if pos < limit and 0x30 <= buf[pos] <= 0x37:
+                            oct_val = (oct_val << 3) + (buf[pos] - 0x30)
+                            pos += 1
+                        else:
+                            break
+                    out.append(oct_val & 0xFF)
+                else:
+                    out.append(esc)
+                    pos += 1
+            elif b == 0x28:
+                depth += 1
+                out.append(b)
+                pos += 1
+            elif b == 0x29:
+                depth -= 1
+                if depth > 0:
+                    out.append(b)
+                pos += 1
+            else:
+                out.append(b)
+                pos += 1
+            if len(out) >= max_len:
+                break
+        if depth == 0:
+            return bytes(out), pos
+        return None, start
+
+    return None, start
+
+
+def _parse_pdf_encrypt_dict(doc: bytes) -> Optional[Dict[str, Any]]:
+    """Extract PDF Standard Security Handler parameters (V=1,2,4 / R=2,3,4) safely."""
+    enc_dict: Optional[bytes] = None
+    enc_obj_num: Optional[int] = None
+
+    # Locate /Encrypt reference (use last match in case of incremental PDF updates)
+    enc_refs = list(RE_PDF_ENCRYPT_REF.finditer(doc))
+    if enc_refs:
+        m_ref = enc_refs[-1]
+        obj_num_b = m_ref.group(1)
+        gen_num_b = m_ref.group(2)
+        try:
+            enc_obj_num = int(obj_num_b)
+        except ValueError:
+            enc_obj_num = None
+        pat = re.compile(
+            rb"(?:^|[\x0a\x0d\x20])" + re.escape(obj_num_b) + rb"\s+" + re.escape(gen_num_b) + rb"\s+obj\b"
+        )
+        obj_matches = list(pat.finditer(doc))
+        if obj_matches:
+            m_obj = obj_matches[-1]
+            end_obj = _find_pdf_endobj_kw(doc, m_obj.end())
+            if end_obj == -1 or end_obj - m_obj.end() > 16384:
+                end_obj = min(len(doc), m_obj.end() + 4096)
+            enc_dict = doc[m_obj.end() : end_obj]
+    else:
+        m_inline = re.search(rb"/Encrypt\s*<<", doc)
+        if m_inline:
+            enc_dict = doc[m_inline.end() - 2 : min(len(doc), m_inline.end() + 4096)]
+
+    if not enc_dict:
+        return None
+
+    # Unescape #XX hex escapes only inside PDF /Name tokens (never inside literal /O or /U strings)
+    enc_unesc = re.sub(
+        rb"/[A-Za-z0-9_#]{1,64}",
+        lambda m: RE_PDF_NAME_HEX.sub(lambda hx: bytes([int(hx.group(1), 16)]), m.group(0)),
+        enc_dict,
+    )
+    if not re.search(rb"/Filter\s*/Standard\b", enc_unesc):
+        return None
+
+    m_v = re.search(rb"/V\s+(\d+)", enc_unesc)
+    m_r = re.search(rb"/R\s+(\d+)", enc_unesc)
+    m_p = re.search(rb"/P\s+(-?\d+)", enc_unesc)
+    if not (m_v and m_r and m_p):
+        return None
+
+    v_val = int(m_v.group(1))
+    r_val = int(m_r.group(1))
+    p_val = int(m_p.group(1))
+    if v_val not in (1, 2, 4) or r_val not in (2, 3, 4):
+        return None
+
+    # Per ISO 32000-1 Table 20: top-level /Length is in bits (40..128, multiple of 8; default 40 for V=1/2, 128 for V=4).
+    # Ignore small byte-valued /Length fields inside nested /CF crypt filter dictionaries (e.g. /Length 5 or 16).
+    default_bits = 128 if v_val == 4 else 40
+    bit_len = default_bits
+    for m_len in re.finditer(rb"/Length\s+(\d+)", enc_unesc):
+        cand_bits = int(m_len.group(1))
+        if 40 <= cand_bits <= 128 and (cand_bits % 8) == 0:
+            bit_len = cand_bits
+            break
+    key_len = bit_len // 8
+
+    # Parse /O and /U directly from raw enc_dict so #XX bytes inside literal strings are preserved verbatim
+    m_o = re.search(rb"/O\s*(?=[(<])", enc_dict)
+    m_u = re.search(rb"/U\s*(?=[(<])", enc_dict)
+    if not (m_o and m_u):
+        return None
+    o_bytes, _ = _parse_pdf_string_token(enc_dict, m_o.end(), max_len=64)
+    u_bytes, _ = _parse_pdf_string_token(enc_dict, m_u.end(), max_len=64)
+    if not o_bytes or len(o_bytes) < 32 or not u_bytes or len(u_bytes) < 32:
+        return None
+
+    encrypt_metadata = True
+    if re.search(rb"/EncryptMetadata\s+false\b", enc_unesc, re.IGNORECASE):
+        encrypt_metadata = False
+
+    stm_identity = v_val == 4 and bool(re.search(rb"/StmF\s*/Identity\b", enc_unesc))
+    str_identity = v_val == 4 and bool(re.search(rb"/StrF\s*/Identity\b", enc_unesc))
+
+    use_aes = False
+    if v_val == 4 and re.search(rb"/CFM\s*/AESV2\b", enc_unesc):
+        use_aes = True
+
+    id0 = b""
+    id_matches = list(RE_PDF_ID_ARRAY.finditer(doc))
+    if id_matches:
+        id_tok, _ = _parse_pdf_string_token(id_matches[-1].group(1), 0, max_len=64)
+        if id_tok:
+            id0 = id_tok
+
+    return {
+        "v": v_val,
+        "r": r_val,
+        "p": p_val,
+        "key_len": key_len,
+        "o": o_bytes[:32],
+        "u": u_bytes[:32],
+        "id0": id0,
+        "encrypt_metadata": encrypt_metadata,
+        "stm_identity": stm_identity,
+        "str_identity": str_identity,
+        "use_aes": use_aes,
+        "enc_obj_num": enc_obj_num,
+    }
+
+
+def _pdf_derive_file_key(enc_info: Dict[str, Any], password: str) -> Optional[bytes]:
+    """Derive and verify a PDF Standard Security Handler (R=2,3,4) file encryption key."""
+    pw_bytes = password.encode("latin1", errors="ignore")[:32]
+    padded = (pw_bytes + _PDF_ENCRYPT_PADDING)[:32]
+
+    h = hashlib.md5()
+    h.update(padded)
+    h.update(enc_info["o"])
+    h.update(struct.pack("<I", enc_info["p"] & 0xFFFFFFFF))
+    h.update(enc_info["id0"])
+    if enc_info["r"] >= 4 and not enc_info["encrypt_metadata"]:
+        h.update(b"\xff\xff\xff\xff")
+    digest = h.digest()
+
+    key_len = enc_info["key_len"]
+    if enc_info["r"] >= 3:
+        for _ in range(50):
+            digest = hashlib.md5(digest[:key_len]).digest()
+    file_key = digest[:key_len]
+
+    if enc_info["r"] == 2:
+        if _rc4(file_key, _PDF_ENCRYPT_PADDING) == enc_info["u"]:
+            return file_key
+        return None
+
+    # R=3 / R=4 (ISO 32000-1 Algorithm 5)
+    chk = hashlib.md5(_PDF_ENCRYPT_PADDING + enc_info["id0"]).digest()
+    enc = _rc4(file_key, chk)
+    for i in range(1, 20):
+        k_i = bytes(b ^ i for b in file_key)
+        enc = _rc4(k_i, enc)
+    if enc == enc_info["u"][:16]:
+        return file_key
+    return None
+
+
+def _pdf_build_decryptor(
+    doc: bytes,
+    password: Optional[Union[str, Sequence[str]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Attempt to unlock an encrypted PDF using caller passwords or empty user password."""
+    enc_info = _parse_pdf_encrypt_dict(doc)
+    if not enc_info:
+        return None
+    candidates = _iter_candidate_passwords(password, [""])
+    for pw in candidates:
+        fkey = _pdf_derive_file_key(enc_info, pw)
+        if fkey is not None:
+            enc_info["file_key"] = fkey
+            return enc_info
+    return None
+
+
+def _pdf_decrypt_object(
+    enc_info: Dict[str, Any],
+    obj_num: int,
+    gen_num: int,
+    data: bytes,
+    max_output: int = MAX_DECOMPRESSED_STREAM_SIZE,
+    deadline: Optional[float] = None,
+) -> bytes:
+    """Decrypt a single PDF object stream or string using ISO 32000-1 Algorithm 1 with budget & deadline caps."""
+    cap = min(max_output, MAX_DECOMPRESSED_STREAM_SIZE)
+    if not data or cap <= 0 or (deadline and time.time() > deadline):
+        return b""
+    file_key: bytes = enc_info["file_key"]
+    key_in = file_key + struct.pack("<I", obj_num & 0xFFFFFF)[:3] + struct.pack("<H", gen_num & 0xFFFF)
+    use_aes = bool(enc_info.get("use_aes"))
+    if use_aes:
+        key_in += b"sAlT"
+    obj_key = hashlib.md5(key_in).digest()[: min(len(file_key) + 5, 16)]
+
+    if use_aes:
+        if len(data) < 32:
+            return b""
+        iv = data[:16]
+        ct = data[16 : 16 + cap + 16]
+        if not _HAS_CRYPTOGRAPHY and len(ct) > MAX_PURE_PYTHON_AES_BYTES:
+            ct = ct[:MAX_PURE_PYTHON_AES_BYTES]
+        pt = _aes_cbc_decrypt(obj_key, iv, ct, deadline=deadline)
+        if pt:
+            pad = pt[-1]
+            if 1 <= pad <= 16 and len(pt) >= pad and pt[-pad:] == bytes([pad]) * pad:
+                pt = pt[:-pad]
+        return pt[:cap]
+
+    # Chunked stateful RC4 with periodic deadline checks to prevent CPU DoS on large streams
+    bounded = data[:cap]
+    s = _rc4_init(obj_key)
+    ri, rj = 0, 0
+    out = bytearray()
+    chunk_sz = 65536
+    for off in range(0, len(bounded), chunk_sz):
+        if deadline and time.time() > deadline:
+            break
+        dec_chunk, ri, rj = _rc4_crypt_stateful(s, ri, rj, bounded[off : off + chunk_sz])
+        out.extend(dec_chunk)
+    return bytes(out)
+
+
+def _iter_pdf_encrypted_js_strings(
+    doc: bytes,
+    enc_info: Dict[str, Any],
+    deadline: Optional[float] = None,
+) -> Iterator[Tuple[int, bytes]]:
+    """Decrypt encrypted literal/hex ``/JS (...)`` or ``/JS <...>`` values in generation-0 PDF objects."""
+    enc_oid = enc_info.get("enc_obj_num")
+    headers = list(RE_PDF_ZERO_OBJ_HEADER.finditer(doc))
+    n_headers = len(headers)
+    cached_endobj = -2
+    count = 0
+    max_js_str = 1024 * 1024  # 1 MB cap per decrypted /JS literal/hex string
+    for idx, m in enumerate(headers):
+        if count >= MAX_PDF_DECRYPT_STRINGS or (deadline and time.time() > deadline):
+            break
+        pos = m.end()
+        if cached_endobj != -1 and cached_endobj < pos:
+            cached_endobj = _find_pdf_endobj_kw(doc, pos)
+        if cached_endobj == -1:
+            break
+        next_hdr = headers[idx + 1].start() if idx + 1 < n_headers else len(doc)
+        obj_end = min(cached_endobj, next_hdr, pos + max_js_str + 4096)
+        if obj_end <= pos:
+            continue
+        try:
+            oid = int(m.group(1))
+        except ValueError:
+            continue
+        if enc_oid is not None and oid == enc_oid:
+            continue
+        obj_body = doc[pos:obj_end]
+        if b"/JS" not in obj_body:
+            continue
+        for m_js in RE_PDF_JS_STR_KEY.finditer(obj_body):
+            if count >= MAX_PDF_DECRYPT_STRINGS:
+                break
+            raw_tok, _ = _parse_pdf_string_token(obj_body, m_js.end(), max_len=max_js_str)
+            if raw_tok:
+                dec = _pdf_decrypt_object(enc_info, oid, 0, raw_tok, deadline=deadline)
+                if dec:
+                    count += 1
+                    yield oid, dec
+
+
 def _find_pdf_stream_kw(doc: bytes, start: int) -> Tuple[int, int]:
     """Locate the next PDF ``stream`` keyword followed by CR, LF, or CRLF in linear time."""
     n = len(doc)
@@ -2266,35 +2659,548 @@ def normalize_unicode_evasion(data: bytes) -> Optional[bytes]:
     return None
 
 
-def _resolve_default_yara_path(filename: str) -> str:
-    """Resolve bundled YARA rule paths safely without trusting the current working directory."""
-    candidates: List[Path] = []
-    if getattr(sys, "frozen", False):
-        # 1. Prefer bundled PyInstaller _MEIPASS rules first so untrusted directories next to
-        #    quicksand.exe (e.g. Downloads/) cannot shadow built-in signatures.
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            meipass_dir = Path(meipass)
-            candidates.append(meipass_dir / "quicksand" / filename)
-            candidates.append(meipass_dir / filename)
-        exe_dir = Path(sys.executable).resolve().parent
-        candidates.append(exe_dir / "quicksand" / filename)
-        candidates.append(exe_dir / filename)
+def get_default_rules_cache_dir() -> Path:
+    """Return the user-scoped directory for synced QuickSand signature feeds.
+
+    Respects ``QUICKSAND_RULES_CACHE_DIR`` when set; otherwise uses the platform
+    standard local data directory (``%LOCALAPPDATA%\\quicksand\\rules`` on Windows,
+    ``$XDG_DATA_HOME/quicksand/rules`` or ``~/.local/share/quicksand/rules`` on POSIX).
+    """
+    override = (os.environ.get("QUICKSAND_RULES_CACHE_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+
+    if os.name == "nt":
+        local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "quicksand" / "rules"
+        return Path.home() / "AppData" / "Local" / "quicksand" / "rules"
+
+    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    if xdg_data:
+        return Path(xdg_data).expanduser() / "quicksand" / "rules"
+    return Path.home() / ".local" / "share" / "quicksand" / "rules"
+
+
+def _discover_entrypoint_rules_dir() -> Optional[Path]:
+    """Discover an optional installed rule-pack wheel (e.g. ``quicksand-rules-pro``).
+
+    A rule-pack package registers a ``quicksand.rules`` entry point whose callable
+    returns a directory path containing ``quicksand_{exploits,exe,pdf}.yara``.
+    """
+    try:
+        import importlib.metadata as importlib_metadata
+    except ImportError:
+        return None
 
     try:
-        module_dir = Path(__file__).resolve().parent
-        candidates.append(module_dir / filename)
+        eps_all = importlib_metadata.entry_points()
+        if hasattr(eps_all, "select"):
+            eps = list(eps_all.select(group=RULES_ENTRY_POINT_GROUP))
+        elif isinstance(eps_all, dict):
+            eps = list(eps_all.get(RULES_ENTRY_POINT_GROUP, ()))
+        else:
+            eps = [ep for ep in eps_all if getattr(ep, "group", None) == RULES_ENTRY_POINT_GROUP]
+    except Exception:
+        return None
+
+    for ep in eps:
+        try:
+            provider = ep.load()
+            result = provider() if callable(provider) else provider
+            if result:
+                candidate_dir = Path(result)
+                if candidate_dir.is_dir():
+                    return candidate_dir
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_yara_with_source(
+    filename: str,
+    rules_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[str, str]:
+    """Resolve a YARA rule filename and return ``(path, source_label)``.
+
+    Resolution order (never trusts the current working directory):
+      1. Explicit ``rules_dir`` argument
+      2. ``QUICKSAND_RULES_DIR`` environment variable
+      3. Installed ``quicksand.rules`` Python entry-point package (e.g. Pro wheel)
+      4. User synced feed directory (``get_default_rules_cache_dir()``)
+      5. Bundled rules (PyInstaller ``_MEIPASS``, executable dir, or package module dir)
+    """
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise ValueError(f"Invalid YARA rule filename: {filename!r}")
+
+    candidates: List[Tuple[Path, str]] = []
+
+    if rules_dir is not None and str(rules_dir).strip():
+        candidates.append((Path(rules_dir).expanduser() / filename, "explicit_dir"))
+
+    env_dir = (os.environ.get("QUICKSAND_RULES_DIR") or "").strip()
+    if env_dir:
+        candidates.append((Path(env_dir).expanduser() / filename, "env_dir"))
+
+    ep_dir = _discover_entrypoint_rules_dir()
+    if ep_dir is not None:
+        candidates.append((ep_dir / filename, "entrypoint"))
+
+    try:
+        cache_dir = get_default_rules_cache_dir()
+        candidates.append((cache_dir / filename, "synced_feed"))
     except Exception:
         pass
 
-    for candidate in candidates:
+    if getattr(sys, "frozen", False):
+        # Prefer bundled PyInstaller _MEIPASS rules before exe_dir so untrusted directories
+        # next to quicksand.exe (e.g. Downloads/) cannot shadow built-in signatures.
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            meipass_dir = Path(meipass)
+            candidates.append((meipass_dir / "quicksand" / filename, "bundled"))
+            candidates.append((meipass_dir / filename, "bundled"))
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append((exe_dir / "quicksand" / filename, "bundled"))
+        candidates.append((exe_dir / filename, "bundled"))
+
+    try:
+        module_dir = Path(__file__).resolve().parent
+        candidates.append((module_dir / filename, "bundled"))
+    except Exception:
+        pass
+
+    for candidate, source in candidates:
         try:
             if candidate.is_file():
-                return str(candidate)
+                return str(candidate), source
         except OSError:
             continue
 
-    return str(candidates[0]) if candidates else filename
+    if candidates:
+        return str(candidates[-1][0]), candidates[-1][1]
+    return filename, "bundled"
+
+
+def _resolve_default_yara_path(
+    filename: str,
+    rules_dir: Optional[Union[str, Path]] = None,
+) -> str:
+    """Resolve YARA rule paths safely without trusting the current working directory."""
+    path, _source = _resolve_yara_with_source(filename, rules_dir=rules_dir)
+    return path
+
+
+def _sha256_file(path: Path) -> Optional[str]:
+    """Return lowercase hex SHA-256 digest for a file, or ``None`` if unreadable."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def get_rules_info(rules_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """Inspect active QuickSand YARA rule files, sources, hashes, and feed manifest metadata."""
+    files_info: Dict[str, Any] = {}
+    manifest_dirs: List[Path] = []
+
+    for fname in ALLOWED_RULE_FILENAMES:
+        resolved_str, source = _resolve_yara_with_source(fname, rules_dir=rules_dir)
+        resolved_path = Path(resolved_str)
+        exists = resolved_path.is_file()
+        size = 0
+        mtime: Optional[float] = None
+        if exists:
+            try:
+                st = resolved_path.stat()
+                size = st.st_size
+                mtime = st.st_mtime
+            except OSError:
+                pass
+            parent_dir = resolved_path.parent
+            if parent_dir not in manifest_dirs:
+                manifest_dirs.append(parent_dir)
+
+        files_info[fname] = {
+            "path": resolved_str,
+            "source": source,
+            "exists": exists,
+            "size": size,
+            "mtime": mtime,
+            "sha256": _sha256_file(resolved_path) if exists else None,
+        }
+
+    for opt_name in OPTIONAL_FEED_RULE_FILENAMES:
+        resolved_str, source = _resolve_yara_with_source(opt_name, rules_dir=rules_dir)
+        resolved_path = Path(resolved_str)
+        if resolved_path.is_file():
+            try:
+                st = resolved_path.stat()
+                size, mtime = st.st_size, st.st_mtime
+            except OSError:
+                size, mtime = 0, None
+            files_info[opt_name] = {
+                "path": resolved_str,
+                "source": source,
+                "exists": True,
+                "size": size,
+                "mtime": mtime,
+                "sha256": _sha256_file(resolved_path),
+            }
+
+    manifest_meta: Optional[Dict[str, Any]] = None
+    for mdir in manifest_dirs:
+        mpath = mdir / "manifest.json"
+        if mpath.is_file():
+            try:
+                raw = mpath.read_text(encoding="utf-8")
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    manifest_meta = {
+                        "path": str(mpath),
+                        "version": parsed.get("version"),
+                        "tier": parsed.get("tier"),
+                        "built_at": parsed.get("built_at"),
+                        "synced_at": parsed.get("synced_at"),
+                        "rule_counts": parsed.get("rule_counts"),
+                    }
+                    break
+            except Exception:
+                continue
+
+    return {
+        "quicksand_version": quicksand.__version__ if "quicksand" in globals() else None,
+        "cache_dir": str(get_default_rules_cache_dir()),
+        "env_rules_dir": (os.environ.get("QUICKSAND_RULES_DIR") or "").strip() or None,
+        "manifest": manifest_meta,
+        "files": files_info,
+    }
+
+
+def _validate_feed_url(url: str, *, allow_http_local: bool = True) -> str:
+    """Validate feed URL: enforce HTTPS (allowing loopback HTTP only when permitted)."""
+    cleaned = (url or "").strip()
+    if not cleaned or _RE_CTRL_CHARS.search(cleaned):
+        raise ValueError("Invalid feed URL")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not parsed.netloc or not host:
+        raise ValueError(f"Feed URL is missing a host: {cleaned!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("Feed URL must not contain embedded credentials")
+    if scheme == "https":
+        return cleaned
+    if allow_http_local and scheme == "http" and host in ("localhost", "127.0.0.1", "::1"):
+        return cleaned
+    raise ValueError(f"Feed URL must use HTTPS (got {scheme!r})")
+
+
+class _NoCrossHostAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip sensitive auth headers if a server redirects to a different origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_origin = urllib.parse.urlsplit(req.full_url)
+        new_origin = urllib.parse.urlsplit(new_req.full_url)
+        if (old_origin.scheme.lower(), old_origin.netloc.lower()) != (
+            new_origin.scheme.lower(),
+            new_origin.netloc.lower(),
+        ):
+            for hdr in ("Authorization", "X-api-key", "X-API-Key"):
+                if new_req.has_header(hdr):
+                    new_req.remove_header(hdr)
+                if new_req.has_unredirected_header(hdr):
+                    new_req.unredirected_hdrs.pop(hdr, None)
+        return new_req
+
+
+def _http_fetch_bounded(
+    url: str,
+    *,
+    headers: Dict[str, str],
+    max_bytes: int,
+    timeout: int,
+    allow_http_local: bool = True,
+) -> Tuple[int, Dict[str, str], bytes]:
+    """Fetch a URL using stdlib urllib with strict byte caps, TLS verification, and safe redirects."""
+    _validate_feed_url(url, allow_http_local=allow_http_local)
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    ssl_ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        _NoCrossHostAuthRedirectHandler(),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"Response from {url} exceeded maximum allowed size ({max_bytes} bytes)"
+                    )
+                chunks.append(chunk)
+            return status, resp_headers, b"".join(chunks)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return 304, {k.lower(): v for k, v in exc.headers.items()}, b""
+        err_body = ""
+        try:
+            err_body = exc.read(1024).decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        detail = f": {err_body}" if err_body else ""
+        raise RuntimeError(f"Feed request failed with HTTP {exc.code}{detail}") from exc
+
+
+def update_rules(
+    *,
+    api_key: Optional[str] = None,
+    feed_url: Optional[str] = None,
+    target_dir: Optional[Union[str, Path]] = None,
+    timeout: int = FEED_REQUEST_TIMEOUT_SEC,
+    force: bool = False,
+    allow_http_local: bool = True,
+) -> Dict[str, Any]:
+    """Synchronize QuickSand YARA signatures from a remote feed (e.g. malwaretracker.com Pro).
+
+    Validates HTTPS transport, checks manifest SHA-256 digests, compiles every downloaded
+    YARA bundle with ``yara.compile()`` in an isolated staging directory, and atomically
+    swaps the rules into ``target_dir`` via ``os.replace()``. If any step fails, existing
+    active rules remain completely untouched.
+
+    Args:
+        api_key: Pro subscription API key (defaults to ``MALWARETRACKER_API_KEY`` or
+            ``QUICKSAND_API_KEY``).
+        feed_url: Base feed URL (defaults to ``QUICKSAND_FEED_URL`` or ``DEFAULT_FEED_URL``).
+        target_dir: Destination directory (defaults to ``get_default_rules_cache_dir()``).
+        timeout: HTTP timeout in seconds per request.
+        force: Re-download all rule files even if local version and digests match.
+        allow_http_local: Allow ``http://`` strictly for loopback addresses (local dev/tests).
+
+    Returns:
+        Dictionary describing the update outcome (``status``, ``updated``, ``version``,
+        ``tier``, ``target_dir``, ``files``).
+    """
+    resolved_url = _validate_feed_url(
+        feed_url or os.environ.get("QUICKSAND_FEED_URL") or DEFAULT_FEED_URL,
+        allow_http_local=allow_http_local,
+    ).rstrip("/")
+    resolved_key = (
+        api_key
+        if api_key is not None
+        else (os.environ.get("MALWARETRACKER_API_KEY") or os.environ.get("QUICKSAND_API_KEY") or "")
+    ).strip()
+
+    dest_dir = Path(target_dir).expanduser() if target_dir is not None else get_default_rules_cache_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(dest_dir, 0o700)
+        except OSError:
+            pass
+
+    existing_manifest: Dict[str, Any] = {}
+    existing_manifest_path = dest_dir / "manifest.json"
+    if existing_manifest_path.is_file():
+        try:
+            parsed_existing = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_existing, dict):
+                existing_manifest = parsed_existing
+        except Exception:
+            existing_manifest = {}
+
+    qs_ver = quicksand.__version__ if "quicksand" in globals() else "2.3"
+    base_headers: Dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": f"quicksand/{qs_ver}",
+    }
+    if resolved_key:
+        base_headers["Authorization"] = f"Bearer {resolved_key}"
+        base_headers["X-API-Key"] = resolved_key
+
+    manifest_headers = dict(base_headers)
+    if not force and isinstance(existing_manifest.get("etag"), str) and existing_manifest["etag"]:
+        manifest_headers["If-None-Match"] = existing_manifest["etag"]
+
+    manifest_url = f"{resolved_url}/manifest"
+    status, resp_headers, raw_manifest = _http_fetch_bounded(
+        manifest_url,
+        headers=manifest_headers,
+        max_bytes=MAX_MANIFEST_BYTES,
+        timeout=timeout,
+        allow_http_local=allow_http_local,
+    )
+
+    if status == 304:
+        return {
+            "status": "up_to_date",
+            "updated": False,
+            "version": existing_manifest.get("version"),
+            "tier": existing_manifest.get("tier"),
+            "target_dir": str(dest_dir),
+            "files": {
+                fname: str(dest_dir / fname)
+                for fname in ALLOWED_RULE_FILENAMES
+                if (dest_dir / fname).is_file()
+            },
+        }
+
+    try:
+        manifest = json.loads(raw_manifest.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Feed manifest is not valid JSON: {exc}") from exc
+
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise ValueError("Feed manifest is missing required 'files' mapping")
+
+    manifest_files: Dict[str, Any] = manifest["files"]
+    sync_filenames: List[str] = list(ALLOWED_RULE_FILENAMES)
+    for opt_name in OPTIONAL_FEED_RULE_FILENAMES:
+        if opt_name in manifest_files:
+            sync_filenames.append(opt_name)
+
+    for req_name in sync_filenames:
+        entry = manifest_files.get(req_name)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Feed manifest is missing required rule file {req_name!r}")
+        expected_sha = str(entry.get("sha256") or "").strip().lower()
+        if not _RE_SHA256_HEX.fullmatch(expected_sha):
+            raise ValueError(f"Feed manifest has invalid SHA-256 for {req_name!r}")
+
+    # Skip download when local files already match every expected digest
+    if not force:
+        all_match = True
+        for req_name in sync_filenames:
+            expected_sha = str(manifest_files[req_name]["sha256"]).strip().lower()
+            local_sha = _sha256_file(dest_dir / req_name)
+            if local_sha != expected_sha:
+                all_match = False
+                break
+        if all_match:
+            return {
+                "status": "up_to_date",
+                "updated": False,
+                "version": manifest.get("version"),
+                "tier": manifest.get("tier"),
+                "target_dir": str(dest_dir),
+                "files": {fname: str(dest_dir / fname) for fname in sync_filenames},
+            }
+
+    feed_origin = urllib.parse.urlsplit(resolved_url)
+    staging_dir = Path(tempfile.mkdtemp(prefix=".qs_update_", dir=str(dest_dir)))
+    try:
+        staged_paths: Dict[str, Path] = {}
+        downloaded_meta: Dict[str, Dict[str, Any]] = {}
+
+        for fname in sync_filenames:
+            entry = manifest_files[fname]
+            expected_sha = str(entry["sha256"]).strip().lower()
+            entry_url = str(entry.get("url") or "").strip()
+
+            if entry_url:
+                if entry_url.startswith(("http://", "https://")):
+                    file_url = _validate_feed_url(entry_url, allow_http_local=allow_http_local)
+                else:
+                    file_url = _validate_feed_url(
+                        f"{resolved_url}/{entry_url.lstrip('/')}",
+                        allow_http_local=allow_http_local,
+                    )
+            else:
+                file_url = f"{resolved_url}/file/{fname}"
+
+            # Only send customer credentials to the exact same origin as feed_url
+            dl_origin = urllib.parse.urlsplit(file_url)
+            dl_headers = {"User-Agent": f"quicksand/{qs_ver}"}
+            if (
+                resolved_key
+                and dl_origin.scheme.lower() == feed_origin.scheme.lower()
+                and dl_origin.netloc.lower() == feed_origin.netloc.lower()
+            ):
+                dl_headers["Authorization"] = f"Bearer {resolved_key}"
+                dl_headers["X-API-Key"] = resolved_key
+
+            _fstatus, _fheaders, content = _http_fetch_bounded(
+                file_url,
+                headers=dl_headers,
+                max_bytes=MAX_RULE_FILE_BYTES,
+                timeout=timeout,
+                allow_http_local=allow_http_local,
+            )
+
+            actual_sha = hashlib.sha256(content).hexdigest()
+            if not hmac.compare_digest(actual_sha, expected_sha):
+                raise ValueError(
+                    f"SHA-256 mismatch for {fname}: expected {expected_sha}, got {actual_sha}"
+                )
+
+            staged_file = staging_dir / fname
+            staged_file.write_bytes(content)
+
+            # Validate YARA compilation before replacing active rules
+            try:
+                yara.compile(filepath=str(staged_file))
+            except Exception as exc:
+                raise ValueError(f"Downloaded rule file {fname} failed YARA compilation: {exc}") from exc
+
+            staged_paths[fname] = staged_file
+            downloaded_meta[fname] = {
+                "path": str(dest_dir / fname),
+                "sha256": actual_sha,
+                "size": len(content),
+            }
+
+        # Write manifest to staging first, then atomically swap files into place
+        saved_manifest = dict(manifest)
+        if resp_headers.get("etag"):
+            saved_manifest["etag"] = resp_headers["etag"]
+        saved_manifest["synced_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        staged_manifest = staging_dir / "manifest.json"
+        staged_manifest.write_text(json.dumps(saved_manifest, indent=2, sort_keys=True), encoding="utf-8")
+
+        for fname, staged_file in staged_paths.items():
+            final_path = dest_dir / fname
+            os.replace(str(staged_file), str(final_path))
+            if os.name != "nt":
+                try:
+                    os.chmod(final_path, 0o600)
+                except OSError:
+                    pass
+
+        os.replace(str(staged_manifest), str(existing_manifest_path))
+        if os.name != "nt":
+            try:
+                os.chmod(existing_manifest_path, 0o600)
+            except OSError:
+                pass
+
+        return {
+            "status": "updated",
+            "updated": True,
+            "version": manifest.get("version"),
+            "tier": manifest.get("tier"),
+            "built_at": manifest.get("built_at"),
+            "target_dir": str(dest_dir),
+            "files": downloaded_meta,
+        }
+    finally:
+        shutil.rmtree(str(staging_dir), ignore_errors=True)
 
 
 # =====================================================================
@@ -2900,11 +3806,139 @@ _MEDIUM_PRIORITY_ZIP_EXTS = (
 )
 
 
+def _inspect_lnk_container(doc: bytes) -> Optional[bytes]:
+    """Safely parse MS-SHLLINK (.lnk) header, IDList paths, and StringData into a scannable summary.
+
+    Detects structural anomalies used in CVE-2025-9491 (whitespace-padded CLI UI spoofing)
+    and CVE-2024-38217 (non-canonical trailing space/dot or relative IDList paths bypassing MotW).
+    """
+    if len(doc) < 76 or doc[:20] != LNK_MAGIC:
+        return None
+    flags, _file_attrs = struct.unpack_from("<II", doc, 20)
+    is_unicode = bool(flags & 0x80)
+    force_no_linkinfo = bool(flags & 0x100)
+    has_idlist = bool(flags & 0x01)
+    has_linkinfo = bool(flags & 0x02)
+
+    lines: List[str] = [f"LNK_FLAGS: 0x{flags:08x}"]
+    pos = 76
+    n = len(doc)
+
+    # Walk LinkTargetIDList entries for non-canonical file/directory names (CVE-2024-38217)
+    if has_idlist and pos + 2 <= n:
+        idlist_size = struct.unpack_from("<H", doc, pos)[0]
+        pos += 2
+        idlist_end = min(n, pos + idlist_size)
+        cur = pos
+        items_seen = 0
+        while cur + 2 <= idlist_end and items_seen < MAX_LNK_IDLIST_ITEMS:
+            item_sz = struct.unpack_from("<H", doc, cur)[0]
+            if item_sz < 2 or cur + item_sz > idlist_end:
+                break
+            item = doc[cur + 2 : cur + item_sz]
+            items_seen += 1
+            cur += item_sz
+            # File/directory ItemIDs: 0x31/0x32 store ANSI short name at offset 12;
+            # 0x35/0x36 store UTF-16LE name at offset 12; all may carry a BEEF0004 UTF-16LE extension block.
+            if len(item) >= 14 and item[0] in (0x31, 0x32, 0x35, 0x36):
+                if item[0] in (0x35, 0x36):
+                    end_u16 = 12
+                    while end_u16 + 1 < len(item):
+                        if item[end_u16] == 0 and item[end_u16 + 1] == 0:
+                            break
+                        end_u16 += 2
+                    short_name = item[12:end_u16].decode("utf-16-le", errors="ignore")
+                else:
+                    nul = item.find(b"\x00", 12)
+                    short_name = (
+                        item[12:nul].decode("latin1", errors="ignore")
+                        if (nul != -1 and nul > 12)
+                        else ""
+                    )
+                if short_name:
+                    lines.append(f"LNK_IDLIST_ITEM: {short_name}")
+                    if short_name.endswith((" ", ".")) or short_name in (".", ".."):
+                        lines.append(f"LNK_IDLIST_NONCANONICAL: {short_name}")
+
+                beef_idx = item.find(b"\x04\x00\xef\xbe")
+                if beef_idx >= 4:
+                    ext_start = beef_idx - 4
+                    ext_size, ext_ver = struct.unpack_from("<HH", item, ext_start)
+                    hdr_len = (
+                        46 if ext_ver >= 9 else (42 if ext_ver == 8 else (38 if ext_ver == 7 else (20 if ext_ver == 3 else 0)))
+                    )
+                    if hdr_len and ext_size >= hdr_len + 4 and ext_start + hdr_len < len(item):
+                        name_start = ext_start + hdr_len
+                        name_limit = min(len(item), ext_start + ext_size)
+                        end_u16 = name_start
+                        while end_u16 + 1 < name_limit:
+                            if item[end_u16] == 0 and item[end_u16 + 1] == 0:
+                                break
+                            end_u16 += 2
+                        long_name = item[name_start:end_u16].decode("utf-16-le", errors="ignore")
+                        if long_name and (long_name.endswith((" ", ".")) or long_name in (".", "..")):
+                            lines.append(f"LNK_IDLIST_NONCANONICAL: {long_name}")
+        pos = idlist_end
+
+    # Parse LinkInfo (if present)
+    if has_linkinfo and pos + 4 <= n:
+        li_size = struct.unpack_from("<I", doc, pos)[0]
+        if li_size >= 4 and pos + li_size <= n:
+            if force_no_linkinfo:
+                lines.append("LNK_ANOMALY: ForceNoLinkInfo_with_LinkInfo")
+            pos += li_size
+        else:
+            pos = n
+    elif force_no_linkinfo and has_idlist:
+        lines.append("LNK_FLAG_FORCE_NO_LINKINFO: true")
+
+    # Parse StringData sections in strict MS-SHLLINK order
+    string_fields = (
+        (0x04, "NAME"),
+        (0x08, "RELPATH"),
+        (0x10, "WORKDIR"),
+        (0x20, "ARGS"),
+        (0x40, "ICON"),
+    )
+    for bit, field_name in string_fields:
+        if not (flags & bit):
+            continue
+        if pos + 2 > n:
+            break
+        char_count = struct.unpack_from("<H", doc, pos)[0]
+        pos += 2
+        full_byte_len = char_count * (2 if is_unicode else 1)
+        read_len = min(full_byte_len, n - pos, 65536)
+        raw_val = doc[pos : pos + read_len]
+        pos = min(n, pos + full_byte_len)
+        text_val = raw_val.decode("utf-16-le" if is_unicode else "latin1", errors="ignore")
+        if field_name == "ARGS":
+            ws_chars = " \t\r\n\x0b\x0c"
+            lead_ws = len(text_val) - len(text_val.lstrip(ws_chars))
+            max_ws_run = max((len(m.group(0)) for m in re.finditer(r"[ \t\r\n\x0b\x0c]+", text_val)), default=0)
+            lines.append(f"LNK_ARGS_LEN: {len(text_val)} LNK_ARGS_LEAD_WS: {lead_ws} LNK_ARGS_MAX_WS: {max_ws_run}")
+            if (lead_ws >= 40 or max_ws_run >= 80) and text_val.strip():
+                lines.append("LNK_ARGS_WHITESPACE_SPOOF: true")
+            if text_val.strip():
+                lines.append(f"LNK_ARGS: {text_val.strip()[:4096]}")
+        elif text_val:
+            lines.append(f"LNK_{field_name}: {text_val[:512]}")
+            if field_name == "RELPATH" and (
+                text_val.endswith((" ", ".")) or " \\" in text_val or "/" in text_val
+            ):
+                lines.append(f"LNK_RELPATH_NONCANONICAL: {text_val[:256]}")
+
+    if len(lines) <= 1:
+        return None
+    return ("\n".join(lines) + "\n").encode("utf-8", errors="replace")
+
+
 def _zip_entry_priority(zinfo: zipfile.ZipInfo) -> Tuple[int, int]:
-    """Order ZIP/OpenXML entries so active content & metadata scan before large decoy padding."""
+    """Order ZIP/OpenXML entries so active content, symlinks & metadata scan before large decoy padding."""
     low_name = zinfo.filename.lower()
     fsize = max(0, int(getattr(zinfo, "file_size", 0) or 0))
-    if low_name.endswith(_HIGH_PRIORITY_ZIP_EXTS) or any(tok in low_name for tok in _HIGH_PRIORITY_ZIP_TOKENS):
+    is_symlink = ((zinfo.external_attr >> 16) & 0o170000) == 0o120000
+    if is_symlink or low_name.endswith(_HIGH_PRIORITY_ZIP_EXTS) or any(tok in low_name for tok in _HIGH_PRIORITY_ZIP_TOKENS):
         return (0, min(fsize, 4 * 1024 * 1024))
     if low_name.endswith(_MEDIUM_PRIORITY_ZIP_EXTS):
         return (1, fsize)
@@ -2950,9 +3984,13 @@ class quicksand:
 
     _yara_cache: Dict[Tuple[str, float], Any] = {}
 
-    exploityara = _resolve_default_yara_path("quicksand_exploits.yara")
-    execyara = _resolve_default_yara_path("quicksand_exe.yara")
-    pdfyara = _resolve_default_yara_path("quicksand_pdf.yara")
+    _initial_exploityara = _resolve_default_yara_path("quicksand_exploits.yara")
+    _initial_execyara = _resolve_default_yara_path("quicksand_exe.yara")
+    _initial_pdfyara = _resolve_default_yara_path("quicksand_pdf.yara")
+
+    exploityara = _initial_exploityara
+    execyara = _initial_execyara
+    pdfyara = _initial_pdfyara
 
     @classmethod
     def _compile_yara_cached(cls, filepath: str) -> Any:
@@ -3010,6 +4048,7 @@ class quicksand:
         exploityara: Optional[str] = None,
         execyara: Optional[str] = None,
         pdfyara: Optional[str] = None,
+        rules_dir: Optional[Union[str, Path]] = None,
         password: Optional[Union[str, Sequence[str]]] = None,
         max_total_bytes: int = MAX_TOTAL_EXTRACTED_BYTES,
         max_captured_bytes: int = MAX_CAPTURED_BYTES,
@@ -3025,6 +4064,7 @@ class quicksand:
             exploityara: Optional path to a custom exploit YARA rules file.
             execyara: Optional path to a custom executable YARA rules file.
             pdfyara: Optional path to a custom PDF YARA rules file.
+            rules_dir: Optional directory containing ``quicksand_{exploits,exe,pdf}.yara``.
             password: Optional password (or sequence of passwords) for decrypting
                 protected Office documents, ZIP archives, and custom-key CaRT files.
             max_total_bytes: Cumulative extracted byte budget per file (``0`` for unlimited).
@@ -3047,6 +4087,7 @@ class quicksand:
                         exploityara=exploityara,
                         execyara=execyara,
                         pdfyara=pdfyara,
+                        rules_dir=rules_dir,
                         password=password,
                         max_total_bytes=max_total_bytes,
                         max_captured_bytes=max_captured_bytes,
@@ -3071,6 +4112,7 @@ class quicksand:
         exploityara: Optional[str] = None,
         execyara: Optional[str] = None,
         pdfyara: Optional[str] = None,
+        rules_dir: Optional[Union[str, Path]] = None,
         password: Optional[Union[str, Sequence[str]]] = None,
         max_total_bytes: int = MAX_TOTAL_EXTRACTED_BYTES,
         max_captured_bytes: int = MAX_CAPTURED_BYTES,
@@ -3086,6 +4128,8 @@ class quicksand:
             exploityara: Optional override path for ``quicksand_exploits.yara``.
             execyara: Optional override path for ``quicksand_exe.yara``.
             pdfyara: Optional override path for ``quicksand_pdf.yara``.
+            rules_dir: Optional directory containing ``quicksand_{exploits,exe,pdf}.yara``
+                (overrides ``QUICKSAND_RULES_DIR``, installed rule packs, and synced feeds).
             password: Optional password (or sequence of passwords) to try when decrypting
                 encrypted Office files, ZIP archives, and custom-key CaRT containers.
             max_total_bytes: Cumulative extracted byte budget across nested streams (``0`` = no limit).
@@ -3142,12 +4186,27 @@ class quicksand:
             self.results["filename"] = None
             self.data = b""
 
+        cls = type(self)
         if exploityara is not None:
             self.exploityara = exploityara
+        elif rules_dir is None and cls.exploityara != cls._initial_exploityara:
+            self.exploityara = cls.exploityara
+        else:
+            self.exploityara = _resolve_default_yara_path("quicksand_exploits.yara", rules_dir=rules_dir)
+
         if execyara is not None:
             self.execyara = execyara
+        elif rules_dir is None and cls.execyara != cls._initial_execyara:
+            self.execyara = cls.execyara
+        else:
+            self.execyara = _resolve_default_yara_path("quicksand_exe.yara", rules_dir=rules_dir)
+
         if pdfyara is not None:
             self.pdfyara = pdfyara
+        elif rules_dir is None and cls.pdfyara != cls._initial_pdfyara:
+            self.pdfyara = cls.pdfyara
+        else:
+            self.pdfyara = _resolve_default_yara_path("quicksand_pdf.yara", rules_dir=rules_dir)
 
         self.exploitrules = self._compile_yara_cached(self.exploityara)
         self.execrules = self._compile_yara_cached(self.execyara)
@@ -3462,6 +4521,22 @@ class quicksand:
                     self.structure += token + ","
                     self.msg(f"obj {token}")
 
+            pdf_enc = _pdf_build_decryptor(doc, password=self.password) if b"/Encrypt" in doc else None
+            if pdf_enc is not None:
+                if loc == "root":
+                    self.results["pdf_decrypted"] = True
+                if not pdf_enc.get("str_identity"):
+                    for js_oid, dec_js in _iter_pdf_encrypted_js_strings(
+                        doc, pdf_enc, deadline=self._deadline()
+                    ):
+                        if self._is_timed_out() or self._remaining_extract_budget() <= 0:
+                            break
+                        dec_js = dec_js[: self._remaining_extract_budget()]
+                        self._record_extracted(len(dec_js))
+                        js_loc = f"{loc}-pdf_dec_js_{js_oid}_0"
+                        self.scan_pdf(dec_js, js_loc)
+                        self._capture_stream(js_loc, dec_js)
+
             decoded_streams: Dict[int, bytes] = {}
             objstm_bodies: List[bytes] = []
             objstm_bytes_total = 0
@@ -3476,16 +4551,43 @@ class quicksand:
 
                 self.msg(f"stream {num} {gen}")
 
+                norm_dict = RE_PDF_NAME_HEX.sub(
+                    lambda hx: bytes([int(hx.group(1), 16)]), dict_bytes
+                )
                 budget = self._remaining_extract_budget()
+                stream_input = raw_stream
+                is_xref_stm = bool(re.search(rb"/Type\s*/XRef\b", norm_dict))
+                should_decrypt_stm = (
+                    pdf_enc is not None
+                    and not pdf_enc.get("stm_identity")
+                    and not is_xref_stm
+                    and not (pdf_enc.get("encrypt_metadata") is False and b"/Metadata" in norm_dict)
+                )
+                if should_decrypt_stm and pdf_enc is not None:
+                    has_filter = b"/Filter" in norm_dict
+                    dec_cap = min(MAX_DECOMPRESSED_STREAM_SIZE, max(budget, 65536)) if has_filter else budget
+                    if len(raw_stream) > dec_cap:
+                        self.results["skip"] = 1
+                    stream_input = _pdf_decrypt_object(
+                        pdf_enc, num, gen, raw_stream, max_output=dec_cap, deadline=self._deadline()
+                    )
+
                 decoded = decode_pdf_stream(
                     dict_bytes,
-                    raw_stream,
+                    stream_input,
                     max_output=budget,
                     deadline=self._deadline(),
                 )
                 if decoded is not None:
                     self._record_extracted(len(decoded))
-                stream_payload = decoded if decoded is not None else raw_stream
+                    stream_payload = decoded
+                else:
+                    if should_decrypt_stm and stream_input:
+                        if len(stream_input) > budget:
+                            self.results["skip"] = 1
+                            stream_input = stream_input[:budget]
+                        self._record_extracted(len(stream_input))
+                    stream_payload = stream_input
                 if stream_payload:
                     decoded_streams[num] = stream_payload
                     pdf_object_loc = f"{loc}-pdf_{num}_{gen}"
@@ -3493,9 +4595,6 @@ class quicksand:
                     self._capture_stream(pdf_object_loc, stream_payload)
 
                     # If this is an /EmbeddedFile stream or contains an archive/document/PE magic, analyze it
-                    norm_dict = RE_PDF_NAME_HEX.sub(
-                        lambda hx: bytes([int(hx.group(1), 16)]), dict_bytes
-                    )
                     if b"/EmbeddedFile" in norm_dict or stream_payload.startswith(
                         (b"Rar!", b"PK\x03\x04", b"MZ", b"\xd0\xcf\x11\xe0", b"{\\rtf", b"CART\x01\x00")
                     ):
@@ -3515,6 +4614,13 @@ class quicksand:
                                     take = inner_body[: (2 * 1024 * 1024) - objstm_bytes_total]
                                     objstm_bodies.append(take)
                                     objstm_bytes_total += len(take)
+
+            # Scan combined /ObjStm view so cross-object PDF rules (e.g. /Pages + /URI) can match
+            if len(objstm_bodies) >= 2 and not self._is_timed_out():
+                combined_objstm = b"\n".join(objstm_bodies)
+                objstm_loc = f"{loc}-pdf_objstm_combined"
+                self.scan_pdf(combined_objstm, objstm_loc)
+                self._capture_stream(objstm_loc, combined_objstm)
 
             # Reconstruct CMap / ToUnicode and literal page text for lure & content scanning
             if (decoded_streams or objstm_bodies) and not self._is_timed_out():
@@ -3667,6 +4773,7 @@ class quicksand:
                 working_password: Optional[str] = None
                 failed_kdf_entries = 0
                 archive_records: List[Dict[str, Any]] = []
+                symlink_lines: List[str] = []
                 ordered_infolist = sorted(infolist, key=_zip_entry_priority)
 
                 for zinfo in ordered_infolist:
@@ -3677,9 +4784,10 @@ class quicksand:
                         break
                     name = zinfo.filename
                     is_encrypted = bool(zinfo.flag_bits & 0x1) or zinfo.compress_type == 99
+                    is_symlink = ((zinfo.external_attr >> 16) & 0o170000) == 0o120000
 
                     if not is_encrypted:
-                        if zinfo.is_dir():
+                        if zinfo.is_dir() and not is_symlink:
                             continue
                         if not _is_safe_zip_lzma_entry(doc, zinfo, MAX_DECOMPRESSED_STREAM_SIZE):
                             self._record_scan_guardrail(
@@ -3698,6 +4806,14 @@ class quicksand:
                             self.results["skip"] = 1
                         subdata = raw_read[:budget]
                         self._record_extracted(len(subdata))
+                        if is_symlink:
+                            safe_sym_name = re.sub(r"[\r\n]+", " ", name)[:200]
+                            sym_target = re.sub(
+                                r"[\r\n]+",
+                                " ",
+                                subdata[:MAX_ZIP_SYMLINK_TARGET].decode("utf-8", errors="replace"),
+                            ).strip()
+                            symlink_lines.append(f"ZIP_SYMLINK: {safe_sym_name} -> {sym_target}")
                         if track_archive_entries:
                             archive_records.append(
                                 {
@@ -3716,7 +4832,7 @@ class quicksand:
                             self._capture_stream(stream_loc, subdata)
                         continue
 
-                    if zinfo.is_dir():
+                    if zinfo.is_dir() and not is_symlink:
                         continue
 
                     if working_password is None and failed_kdf_entries >= MAX_FAILED_ZIP_KDF_ENTRIES:
@@ -3769,6 +4885,14 @@ class quicksand:
                                 "decrypted": True,
                             }
                         )
+                        if is_symlink:
+                            safe_sym_name = re.sub(r"[\r\n]+", " ", name)[:200]
+                            sym_target = re.sub(
+                                r"[\r\n]+",
+                                " ",
+                                dec_data[:MAX_ZIP_SYMLINK_TARGET].decode("utf-8", errors="replace"),
+                            ).strip()
+                            symlink_lines.append(f"ZIP_SYMLINK: {safe_sym_name} -> {sym_target}")
                         if len(dec_data) > 0:
                             stream_loc = f"{loc}-{name}"
                             self.analyze(dec_data, stream_loc)
@@ -3792,6 +4916,12 @@ class quicksand:
                             f"WARNING: password-protected ZIP entry '{name}' could not be decrypted",
                             strings_info=name,
                         )
+
+                if symlink_lines:
+                    sym_blob = ("\n".join(symlink_lines) + "\n").encode("utf-8", errors="replace")
+                    sym_loc = f"{loc}-zip_symlinks"
+                    self.scan_exploit(sym_blob, sym_loc)
+                    self._capture_stream(sym_loc, sym_blob)
 
                 if archive_records:
                     if loc == "root":
@@ -4025,9 +5155,81 @@ class quicksand:
         return chunks
 
     def analyse_mso(self, doc: bytes, loc: str) -> None:
-        """Analyze MSO / XML / XDP / MIME documents and decode embedded Base64 & ActiveMime streams."""
+        """Analyze MSO / XML / XDP / MIME / EML documents and decode embedded Base64, MIME & ActiveMime streams."""
         self.scan_exploit(doc, str(loc))
         self.scan_exec(doc, str(loc))
+
+        seen_payload_hashes: Set[bytes] = set()
+
+        # Parse RFC 5322 / MIME (.eml / .mht) parts so email attachments & encoded bodies are extracted cleanly
+        head16k = doc[:16384]
+        if RE_MIME_HEADER_LINE.search(head16k) or RE_MIME_CONTENT_TYPE.search(head16k):
+            try:
+                msg = email.message_from_bytes(doc)
+                part_idx = 0
+                walk_idx = 0
+                for part in msg.walk():
+                    walk_idx += 1
+                    if (
+                        walk_idx > MAX_ARCHIVE_ENTRIES * 2
+                        or part_idx >= MAX_ARCHIVE_ENTRIES
+                        or self._is_timed_out()
+                        or self._remaining_extract_budget() <= 0
+                    ):
+                        break
+                    if part.get_content_maintype() == "multipart":
+                        continue
+                    part_idx += 1
+                    fname = part.get_filename()
+                    if isinstance(fname, str) and fname:
+                        fname_bytes = fname.encode("utf-8", errors="replace")
+                        fname_loc = f"{loc}-mime_filename_{part_idx}"
+                        self.scan_exploit(fname_bytes, fname_loc)
+                        self._capture_stream(fname_loc, fname_bytes)
+                    payload = part.get_payload(decode=True)
+                    if not isinstance(payload, bytes) or not payload:
+                        continue
+                    budget = self._remaining_extract_budget()
+                    if len(payload) > budget:
+                        self.results["skip"] = 1
+                        payload = payload[:budget]
+                    if len(payload) < 16 and not fname:
+                        continue
+                    p_digest = hashlib.sha256(payload).digest()
+                    if p_digest in seen_payload_hashes:
+                        continue
+                    seen_payload_hashes.add(p_digest)
+                    self._record_extracted(len(payload))
+                    safe_name = (
+                        re.sub(r"[^A-Za-z0-9._-]", "_", fname)[:64]
+                        if isinstance(fname, str) and fname
+                        else f"part_{part_idx}"
+                    )
+                    part_loc = f"{loc}-mime-{safe_name}"
+                    am_idx = payload.find(b"ActiveMime", 0, 64)
+                    if am_idx != -1:
+                        am_budget = self._remaining_extract_budget()
+                        dc = self.explode_gzuncompress(
+                            payload[am_idx + 10 :], max_output=am_budget, deadline=self._deadline()
+                        )[:am_budget]
+                        if len(dc) >= am_budget and am_budget > 0:
+                            self.results["skip"] = 1
+                        self._record_extracted(len(dc))
+                        am_loc = f"{part_loc}-activemime"
+                        self.analyze(dc, am_loc)
+                        self._capture_stream(am_loc, dc)
+                    else:
+                        if part.get_content_type().lower() == "text/html":
+                            # Preserve MIME HTML context so Outlook NTLM rules (e.g. CVE-2026-124194)
+                            # match decoded quoted-printable and Base64 HTML email bodies.
+                            self.scan_exploit(
+                                b"MIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n" + payload,
+                                f"{part_loc}-mime_html",
+                            )
+                        self.analyze(payload, part_loc)
+                        self._capture_stream(part_loc, payload)
+            except Exception:
+                pass
 
         xdp_chunks = self._extract_xdp_chunks(doc)
         seen_b64: Set[Tuple[int, bytes, bytes]] = set()
@@ -4038,8 +5240,9 @@ class quicksand:
         for chunk_idx, (raw_block, is_xdp_chunk) in enumerate(raw_candidates):
             if self._is_timed_out() or self._remaining_extract_budget() <= 0:
                 break
-            # If the regex captured across a MIME header blank line (\r\n\r\n or \n\n), take the body after the blank line
-            block = re.split(rb"(?:\r\n\r\n|\n\n)", raw_block)[-1].strip()
+            # Strip trailing whitespace BEFORE splitting on internal blank lines so Base64 blocks
+            # followed by \r\n\r\n--boundary are not truncated to empty bytes.
+            block = re.split(rb"(?:\r\n\r\n|\n\n)", raw_block.strip())[-1].strip()
             min_len = 32 if is_xdp_chunk else 64
             if len(block) < min_len:
                 continue
@@ -4063,6 +5266,13 @@ class quicksand:
                     decoded = base64.b64decode(cleaned)[:budget]
                 except Exception:
                     continue
+
+            if not decoded:
+                continue
+            dec_digest = hashlib.sha256(decoded).digest()
+            if dec_digest in seen_payload_hashes:
+                continue
+            seen_payload_hashes.add(dec_digest)
 
             self._record_extracted(len(decoded))
             am_idx = decoded.find(b"ActiveMime", 0, 64)
@@ -4635,6 +5845,14 @@ class quicksand:
                         cab_loc = f"{loc}-cab_{cab_idx}_{cab_fname}"
                         self.analyze(capped_cab, cab_loc)
                         self._capture_stream(cab_loc, capped_cab)
+                # Inspect Windows Shell Link (.lnk) structural metadata (CVE-2025-9491 / CVE-2024-38217)
+                elif len(doc) >= 76 and doc[:20] == LNK_MAGIC:
+                    lnk_meta = _inspect_lnk_container(doc)
+                    if lnk_meta:
+                        lnk_loc = f"{loc}-lnk_meta"
+                        self.scan_exploit(lnk_meta, lnk_loc)
+                        self.scan_exec(lnk_meta, lnk_loc)
+                        self._capture_stream(lnk_loc, lnk_meta)
             norm_doc = normalize_unicode_evasion(doc)
             if norm_doc:
                 norm_loc = f"{loc}-unicode_normalized"
@@ -4660,6 +5878,7 @@ class quicksand:
             return "data"
         head256 = doc[:256]
         head1024 = doc[:1024]
+        head16k = doc[:16384]
         if RE_RTF_HEADER.search(head256) or doc.startswith(b"{\\rt"):
             return "rtf"
         elif doc[:4] == OLE_MAGIC_SHORT:
@@ -4674,13 +5893,31 @@ class quicksand:
             return "pdf"
         elif RE_XDP_HEADER.search(head1024):
             return "xdp"
-        elif RE_MIME_HEADER.search(head256):
-            return "mso"
-        elif RE_XML_HEADER.search(head256):
-            return "mso"
         elif doc[:4] == b"%!PS":
             return "ps"
+        elif (
+            doc[:20] == LNK_MAGIC
+            or doc[:8] == CAB_MAGIC
+            or doc[:3] == GZIP_MAGIC
+            or doc.startswith((b"Rar!", b"MZ", b"CWS", b"FWS", b"7z\xbc\xaf"))
+        ):
+            return "data"
+        elif RE_MIME_HEADER.search(head256):
+            return "mso"
         else:
+            # Restrict extended 16KB MIME/.eml detection strictly to NUL-free RFC 5322 header blocks
+            hdr_end = len(head16k)
+            for sep in (b"\r\n\r\n", b"\n\n"):
+                sep_idx = head16k.find(sep)
+                if sep_idx != -1 and sep_idx < hdr_end:
+                    hdr_end = sep_idx
+            mime_hdr = head16k[:hdr_end]
+            if b"\x00" not in mime_hdr and (
+                RE_MIME_HEADER_LINE.search(mime_hdr) or RE_MIME_CONTENT_TYPE.search(mime_hdr)
+            ):
+                return "mso"
+            if RE_XML_HEADER.search(head256):
+                return "mso"
             return "data"
 
     checkHeader = check_header
@@ -4801,6 +6038,7 @@ def process_file(file_path: str, args: argparse.Namespace) -> None:
         exploityara=args.exploit,
         execyara=args.exe,
         pdfyara=args.pdf,
+        rules_dir=getattr(args, "rules_dir", None),
         password=args.password,
     )
     qs.process()
@@ -4845,6 +6083,7 @@ def process_directory(dir_path: str, args: argparse.Namespace) -> None:
         exploityara=args.exploit,
         execyara=args.exe,
         pdfyara=args.pdf,
+        rules_dir=getattr(args, "rules_dir", None),
         password=args.password,
     )
 
@@ -4901,6 +6140,8 @@ def main(args: Optional[List[str]] = None) -> argparse.Namespace:
         "  quicksand -p infected1 sample.zip\n"
         "  quicksand sample.doc.cart\n"
         "  quicksand -d extracted_streams/ -o report.json samples_dir/\n"
+        "  quicksand --update --api-key $MALWARETRACKER_API_KEY\n"
+        "  quicksand --rules-info\n"
     )
     parser = argparse.ArgumentParser(
         prog="quicksand",
@@ -4915,6 +6156,8 @@ def main(args: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "document",
+        nargs="?",
+        default=None,
         type=str,
         help="path to a document file or directory of documents to scan",
     )
@@ -4978,30 +6221,90 @@ def main(args: Optional[List[str]] = None) -> argparse.Namespace:
         metavar="FILE",
     )
 
-    rules_group = parser.add_argument_group("custom YARA signature options")
+    rules_group = parser.add_argument_group("custom YARA signature & feed options")
     rules_group.add_argument(
         "-e", "--exploit",
-        help="custom path to exploit YARA rules (default: bundled quicksand_exploits.yara)",
+        help="custom path to exploit YARA rules (default: resolved quicksand_exploits.yara)",
         default=None,
         type=str,
         metavar="FILE",
     )
     rules_group.add_argument(
         "-x", "--exe",
-        help="custom path to executable YARA rules (default: bundled quicksand_exe.yara)",
+        help="custom path to executable YARA rules (default: resolved quicksand_exe.yara)",
         default=None,
         type=str,
         metavar="FILE",
     )
     rules_group.add_argument(
         "-a", "--pdf",
-        help="custom path to PDF YARA rules (default: bundled quicksand_pdf.yara)",
+        help="custom path to PDF YARA rules (default: resolved quicksand_pdf.yara)",
         default=None,
         type=str,
         metavar="FILE",
     )
+    rules_group.add_argument(
+        "--rules-dir",
+        help="directory containing quicksand_{exploits,exe,pdf}.yara (overrides QUICKSAND_RULES_DIR)",
+        default=None,
+        type=str,
+        metavar="DIR",
+    )
+    rules_group.add_argument(
+        "--update", "--update-rules",
+        dest="update",
+        help="sync latest YARA signatures from the configured signature feed (e.g. api.malwaretracker.com Pro)",
+        action="store_true",
+    )
+    rules_group.add_argument(
+        "--force-update",
+        help="force re-downloading signatures during --update even if local digests match",
+        action="store_true",
+    )
+    rules_group.add_argument(
+        "--feed-url",
+        help=f"signature feed base URL (default: QUICKSAND_FEED_URL or {DEFAULT_FEED_URL})",
+        default=None,
+        type=str,
+        metavar="URL",
+    )
+    rules_group.add_argument(
+        "--api-key",
+        help="API key for Pro signature feed (default: MALWARETRACKER_API_KEY or QUICKSAND_API_KEY)",
+        default=None,
+        type=str,
+        metavar="KEY",
+    )
+    rules_group.add_argument(
+        "--rules-info",
+        help="display active YARA rule paths, sources, hashes, and feed metadata as JSON",
+        action="store_true",
+    )
 
     parsed_args = parser.parse_args(args)
+
+    if parsed_args.update:
+        try:
+            update_result = update_rules(
+                api_key=parsed_args.api_key,
+                feed_url=parsed_args.feed_url,
+                target_dir=parsed_args.rules_dir,
+                force=parsed_args.force_update,
+            )
+            print(json.dumps(update_result, indent=2, sort_keys=True))
+        except Exception as exc:
+            print(f"Error updating YARA signatures: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if not parsed_args.document and not parsed_args.rules_info:
+            return parsed_args
+
+    if parsed_args.rules_info:
+        print(json.dumps(get_rules_info(rules_dir=parsed_args.rules_dir), indent=2, sort_keys=True))
+        if not parsed_args.document:
+            return parsed_args
+
+    if not parsed_args.document:
+        parser.error("the following arguments are required: document")
 
     if parsed_args.dropdir:
         parsed_args.capture = True
