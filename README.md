@@ -1,4 +1,4 @@
-# QuickSand Version 2.3
+# QuickSand Version 2.3.5
 
 **QuickSand Python Package and Command-Line Tool**
 
@@ -22,6 +22,7 @@ A hosted version, developer REST API, and MCP server (`malwaretracker-mcp`) are 
 - **CybercentreCanada CaRT (`.cart`)**: Native, zero-dependency unpacking and recursive analysis of neutered malware transport containers (both default RC4 key and custom `-p` / Base64 RC4 keys), including extraction of embedded JSON header/footer metadata and unpacked payload hashes.
 - **MIME / MHT / ActiveMime / WordML (`mso`)**: Base64 decoding and zlib inflation of `ActiveMime` headers and embedded payloads.
 - **PostScript (`ps`), OneNote (`.one`), Flash (`CWS`/`FWS`), & Windows Shell (`.lnk`, `.library-ms`, `.settingcontent-ms`)**: Hex/zlib payload extraction and embedded script, deserialization, NTLM coercion, and executable detection.
+- **Extensible YARA Packs & AI/RAG Prompt-Injection Defense**: Native support for loading custom YARA rule packs across all unpacked streams (`--extra-rules`) and optional AI/RAG prompt-injection scanning (`--ai-safety`) powered by the QuickSand Pro `quicksand_ai_safety.yara` ruleset (invisible PDF `3 Tr` / `/ActualText`, OOXML `<w:vanish/>`, Unicode Plane 14 smuggling, and agent tool-call hijacks).
 
 ---
 
@@ -99,10 +100,12 @@ pyinstaller --clean quicksand.spec
 ```text
 usage: quicksand [-h] [--version] [-v] [-c] [-y] [-t SECONDS] [-p PASSWORD]
                  [-d DIR] [-f {json,txt}] [-o FILE] [-e FILE] [-x FILE]
-                 [-a FILE]
-                 document
+                 [-a FILE] [--rules-dir DIR] [--extra-rules FILE]
+                 [--ai-safety] [--ai-rules FILE] [--update] [--force-update]
+                 [--feed-url URL] [--api-key KEY] [--rules-info]
+                 [document]
 
-QuickSand v2.3.4 - Document and PDF malware analysis tool.
+QuickSand v2.3.5 - Document and PDF malware analysis tool.
 Scans nested streams inside Office (OLE2, OpenXML, RTF, VBA, XLM), PDF,
 ZIP (including ZipCrypto & WinZip AES passwords), CaRT (.cart), MIME/ActiveMime,
 PostScript, and OneNote files using YARA signatures.
@@ -111,7 +114,7 @@ positional arguments:
   document              path to a document file or directory of documents to
                         scan
 
-options:
+optional arguments:
   -h, --help            show this help message and exit
   --version             show program's version number and exit
 
@@ -135,14 +138,34 @@ output options:
                         report output format: 'json' or 'txt' (default: json)
   -o FILE, --out FILE   write report output to FILE instead of stdout
 
-custom YARA signature options:
+custom YARA signature & feed options:
   -e FILE, --exploit FILE
-                        custom path to exploit YARA rules (default: bundled
+                        custom path to exploit YARA rules (default: resolved
                         quicksand_exploits.yara)
-  -x FILE, --exe FILE   custom path to executable YARA rules (default: bundled
-                        quicksand_exe.yara)
-  -a FILE, --pdf FILE   custom path to PDF YARA rules (default: bundled
+  -x FILE, --exe FILE   custom path to executable YARA rules (default:
+                        resolved quicksand_exe.yara)
+  -a FILE, --pdf FILE   custom path to PDF YARA rules (default: resolved
                         quicksand_pdf.yara)
+  --rules-dir DIR       directory containing quicksand_{exploits,exe,pdf}.yara
+                        (overrides QUICKSAND_RULES_DIR)
+  --extra-rules FILE    additional YARA rule file to scan across all extracted
+                        streams (repeatable; also reads QUICKSAND_EXTRA_RULES)
+  --ai-safety, --ai     enable AI/RAG prompt-injection scanning using Pro
+                        quicksand_ai_safety.yara (also reads
+                        QUICKSAND_ENABLE_AI=1)
+  --ai-rules FILE       explicit path to quicksand_ai_safety.yara (implies
+                        --ai-safety)
+  --update, --update-rules
+                        sync latest YARA signatures from the configured
+                        signature feed (e.g. api.malwaretracker.com Pro)
+  --force-update        force re-downloading signatures during --update even
+                        if local digests match
+  --feed-url URL        signature feed base URL (default: QUICKSAND_FEED_URL
+                        or https://api.malwaretracker.com/v1/rules)
+  --api-key KEY         API key for Pro signature feed (default:
+                        MALWARETRACKER_API_KEY or QUICKSAND_API_KEY)
+  --rules-info          display active YARA rule paths, sources, hashes, and
+                        feed metadata as JSON
 
 examples:
   quicksand suspicious.doc
@@ -151,6 +174,10 @@ examples:
   quicksand -p infected1 sample.zip
   quicksand sample.doc.cart
   quicksand -d extracted_streams/ -o report.json samples_dir/
+  quicksand --update --api-key $MALWARETRACKER_API_KEY
+  quicksand --ai-safety suspicious.pdf
+  quicksand --extra-rules custom_rules.yara suspicious.doc
+  quicksand --rules-info
 ```
 
 ### Scan a Single Document
@@ -242,14 +269,23 @@ For live interactive scanning, REST API access, and MCP server integration, visi
 
 ## Signature Feeds & Licensing
 
-- **Engine License:** MIT ([LICENSE](LICENSE))
-- **Community YARA Signatures:** Detection Rule License 1.1 (DRL 1.1) ([RULES_LICENSE.md](RULES_LICENSE.md))
-- **Pro Signature Feed (`malwaretracker.com`):** Paying subscribers receive newly authored exploit & malware signatures 60 days ahead of the open-source repository via `quicksand --update-rules` (`--update`) or the private `quicksand-rules-pro` wheel. See [docs/RULES_FEED.md](docs/RULES_FEED.md) for setup and feed architecture details.
+- **Engine License:** MIT ([LICENSE](LICENSE)) — free to embed in commercial, enterprise, and air-gapped pipelines.
+- **Community YARA Signatures:** Detection Rule License 1.1 (DRL 1.1) ([RULES_LICENSE.md](RULES_LICENSE.md)) — 263+ bundled Office, PDF, archive, and executable signatures.
+- **QuickSand Pro Signature Feed ([malwaretracker.com](https://malwaretracker.com/#pricing)):** Commercial subscription for SOCs, DFIR teams, and production ingestion pipelines:
+  - **60-day early access** to newly authored Office, PDF, RTF, archive, and executable CVE signatures ahead of the open-source repository.
+  - **19 exclusive AI/RAG prompt-injection signatures** (`quicksand_ai_safety.yara`, Pro-only) enabled natively via `quicksand --ai-safety` or `QUICKSAND_ENABLE_AI=1`.
+  - **One-command verified sync** (`quicksand --update-rules`) over HTTPS with SHA-256 verification, `yara.compile()` pre-swap validation, and atomic file replacement—plus private `quicksand-rules-pro` Python wheel packaging for CI/CD and air-gapped environments. See [docs/RULES_FEED.md](docs/RULES_FEED.md) for setup details.
 
 ```bash
-# Sync Pro signatures from api.malwaretracker.com
+# Sync Pro CVE + AI/RAG signatures from api.malwaretracker.com
 export MALWARETRACKER_API_KEY="mt_live_..."
 quicksand --update-rules
+
+# Scan with Pro exploit rules + exclusive AI/RAG prompt-injection rules
+quicksand --ai-safety suspicious.pdf
+
+# Add your own custom YARA rules alongside QuickSand signatures
+quicksand --extra-rules internal_rules.yara suspicious.doc
 
 # Inspect active signature paths, sources, and SHA-256 digests
 quicksand --rules-info
