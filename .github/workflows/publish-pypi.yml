@@ -38,13 +38,14 @@ jobs:
         run: |
           python -m build
           twine check dist/*
+          python -c "import hashlib, pathlib; files = sorted(list(pathlib.Path('dist').glob('*.whl')) + list(pathlib.Path('dist').glob('*.tar.gz'))); pathlib.Path('dist/SHA256SUMS.txt').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files), encoding='utf-8')"
 
       - name: Publish to PyPI
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          twine upload --skip-existing --non-interactive dist/*
+          twine upload --skip-existing --non-interactive dist/*.whl dist/*.tar.gz
 
       - name: Create GitHub Release and attach Python packages
         if: startsWith(github.ref, 'refs/tags/')
@@ -53,4 +54,4 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           gh release view "$TAG_NAME" >/dev/null 2>&1 || gh release create "$TAG_NAME" --generate-notes || true
-          gh release upload "$TAG_NAME" dist/*.whl dist/*.tar.gz --clobber
+          gh release upload "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber

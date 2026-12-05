@@ -91,17 +91,27 @@ def getFile(file_uuid):
     return data, filename
 
 
+def _s3_encryption_kwargs():
+    """Return S3 server-side encryption kwargs (SSE-KMS when QS_KMS_KEY is set, else AES-256)."""
+    kms_key = (os.environ.get("QS_KMS_KEY") or getattr(config, "qs_kms_key", None) or "").strip()
+    if kms_key:
+        return {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": kms_key}
+    return {"ServerSideEncryption": "AES256"}
+
+
 def cacheReport(sha256, sha512, data):
     sha256_norm = (sha256 or "").strip().lower()
     sha512_norm = (sha512 or "").strip().lower()
     if not RE_SHA256.fullmatch(sha256_norm):
         return
+    sse_kwargs = _s3_encryption_kwargs()
     try:
         config.boto_s3.put_object(
             Bucket=config.qs_bucket,
             Key=f"report/{sha256_norm}.json",
             Body=data,
             ContentType="application/json",
+            **sse_kwargs,
         )
         print(f"{time.time()} cached report: {sha256_norm} (sha256)")
         if RE_SHA512.fullmatch(sha512_norm):
@@ -110,6 +120,7 @@ def cacheReport(sha256, sha512, data):
                 Key=f"report/{sha512_norm}.json",
                 Body=json.dumps({"_alias_sha256": sha256_norm}),
                 ContentType="application/json",
+                **sse_kwargs,
             )
             print(f"{time.time()} cached SHA-512 alias pointer: {sha512_norm}")
     except Exception as e:

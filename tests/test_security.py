@@ -1280,12 +1280,24 @@ def test_core_worker_thread_timeout_and_decompression_bomb_caps():
 def test_dockerfiles_requirements_and_frontend_xss_hardening():
     repo_root = Path(__file__).resolve().parents[1]
 
-    # 1. Verify Dockerfiles create & switch to non-root UID 10001 with /sbin/nologin
+    # 1. Verify Dockerfiles use Debian Trixie (OpenSSL 3.5+ ML-KEM PQ-TLS) and non-root UID 10001
     for df_rel in ("gcloud/function/Dockerfile", "lambda/Dockerfile"):
         df_text = (repo_root / df_rel).read_text(encoding="utf-8")
+        assert "slim-trixie" in df_text, f"{df_rel} should use slim-trixie base for OpenSSL 3.5+ PQ-TLS"
         assert "10001" in df_text, f"{df_rel} missing UID 10001"
         assert "/sbin/nologin" in df_text, f"{df_rel} missing /sbin/nologin"
         assert "USER 10001" in df_text, f"{df_rel} missing USER 10001"
+
+    # 1b. Verify AWS Lambda S3 config enforces SigV4 (HMAC-SHA256) and SSE encryption
+    cfg_text = (repo_root / "lambda/functions/config.py").read_text(encoding="utf-8")
+    signurl_text = (repo_root / "lambda/functions/signurl.py").read_text(encoding="utf-8")
+    lam_text = (repo_root / "lambda/functions/lambda_function.py").read_text(encoding="utf-8")
+    assert "signature_version='s3v4'" in cfg_text
+    assert "'addressing_style':'path'" not in cfg_text
+    assert "signature_version='s3v4'" in signurl_text
+    assert '"ServerSideEncryption": "AES256"' in lam_text
+    assert '"ServerSideEncryption": "aws:kms"' in lam_text
+    assert '"SSEKMSKeyId"' in lam_text
 
     # 2. Verify requirements.txt files pin upper & lower version bounds
     for req_rel in ("requirements.txt", "gcloud/function/requirements.txt"):

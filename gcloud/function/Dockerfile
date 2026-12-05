@@ -1,4 +1,5 @@
-FROM python:3.11-slim
+# Debian 13 (Trixie) ships OpenSSL 3.5+ with native FIPS 203 ML-KEM (X25519MLKEM768) PQ-TLS support
+FROM python:3.13-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

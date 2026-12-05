@@ -9,8 +9,11 @@ import re
 import uuid
 
 import boto3
+import botocore.config
 from botocore.exceptions import ClientError
 import config
+
+_S3_SIGV4_CONFIG = botocore.config.Config(signature_version='s3v4')
 
 MAX_UPLOAD_BYTES = int(os.environ.get("QS_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 RE_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f\r\n]")
@@ -51,7 +54,7 @@ def _sanitize_filename(raw_filename):
 def create_presigned_post(bucket_name, object_name,
                           fields=None, conditions=None, expiration=3600):
     """Generate a presigned URL S3 POST request to upload a file."""
-    s3_client = boto3.client('s3')
+    s3_client = boto3.client('s3', config=_S3_SIGV4_CONFIG)
     try:
         response = s3_client.generate_presigned_post(
             bucket_name,
@@ -69,7 +72,7 @@ def create_presigned_post(bucket_name, object_name,
 
 def create_presigned_url(bucket_name, object_name, expiration=3600):
     """Generate a presigned URL to share an S3 object."""
-    s3_client = boto3.client('s3')
+    s3_client = boto3.client('s3', config=_S3_SIGV4_CONFIG)
     try:
         response = s3_client.generate_presigned_url(
             'get_object',
