@@ -5,14 +5,14 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setuptools.setup(
     name="quicksand",
-    version="2.3.4",
+    version="2.3.5",
     author="tylabs.com",
     author_email="nospam@tylabs.com",
     description="QuickSand is a module to scan streams inside documents with Yara",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/tylabs/quicksand",
-    download_url="https://github.com/tylabs/quicksand/archive/refs/tags/2.3.4.tar.gz",
+    download_url="https://github.com/tylabs/quicksand/archive/refs/tags/2.3.5.tar.gz",
     include_package_data=True,
     package_data={
         "quicksand": ["*.yara"],

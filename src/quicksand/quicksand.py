@@ -3977,7 +3977,7 @@ class quicksand:
         >>> print(qs.results["risk"], qs.results["score"])
     """
 
-    __version__ = "2.3.4"
+    __version__ = "2.3.5"
     __author__ = "tylabs.com"
     __copyright__ = "Copyright 2026, @tylabs"
     __license__ = "MIT"
@@ -4233,6 +4233,11 @@ class quicksand:
 
         # Optional extra YARA rulesets (e.g. Pro AI/RAG safety rules or custom SOC rules)
         self._extra_scanned_locs: Set[Tuple[str, int]] = set()
+        self._ai_findings: List[Dict[str, Any]] = []
+        self._ai_seen_stream_rules: Set[Tuple[str, str]] = set()
+        self._ai_exploit_rules: Set[str] = set()
+        self._ai_warning_rules: Set[str] = set()
+        self._ai_feature_rules: Set[str] = set()
         self.extrayara: List[str] = []
         self.extrarules: List[Tuple[str, Any]] = []
         self.aiyara: Optional[str] = None
@@ -4526,6 +4531,58 @@ class quicksand:
                 }
 
             self.results["results"].setdefault(loc_str, []).append(entry)
+            if rule_type == "ai_safety" or meta.get("is_ai_safety") is True:
+                if (loc_str, match.rule) not in self._ai_seen_stream_rules:
+                    self._ai_seen_stream_rules.add((loc_str, match.rule))
+                    is_w = bool(meta.get("is_warning", False))
+                    is_f = bool(meta.get("is_feature", False))
+                    is_e = bool(meta.get("is_exploit", not (is_w or is_f)))
+                    if is_e:
+                        self._ai_exploit_rules.add(match.rule)
+                        sev = "high"
+                    elif is_w:
+                        self._ai_warning_rules.add(match.rule)
+                        sev = "medium"
+                    else:
+                        self._ai_feature_rules.add(match.rule)
+                        sev = "low"
+                    def_rank = 0 if (is_f and not is_w and not is_e) else (3 if is_w else 5)
+                    try:
+                        rank_int = int(rank) if rank is not None else def_rank
+                    except (ValueError, TypeError):
+                        rank_int = def_rank
+                    ai_strings: List[Dict[str, Any]] = []
+                    for sm in (match.strings if isinstance(match.strings, list) else [])[:5]:
+                        if hasattr(sm, "identifier") and hasattr(sm, "instances"):
+                            ident = str(sm.identifier)
+                            for inst in sm.instances:
+                                if len(ai_strings) >= 5:
+                                    break
+                                raw_md = getattr(inst, "matched_data", b"") or b""
+                                snip = raw_md.decode("utf-8", errors="replace")
+                                snip = " ".join(snip.split())[:160]
+                                ai_strings.append(
+                                    {
+                                        "identifier": ident,
+                                        "offset": int(getattr(inst, "offset", 0)),
+                                        "snippet": snip,
+                                    }
+                                )
+                    self._ai_findings.append(
+                        {
+                            "rule": match.rule,
+                            "stream": loc_str,
+                            "description": desc or match.rule,
+                            "category": str(meta.get("sigtype") or "ai_prompt_injection"),
+                            "rank": rank_int,
+                            "mitre": mitre or "T1059",
+                            "is_exploit": is_e,
+                            "is_warning": is_w,
+                            "is_feature": is_f,
+                            "severity": sev,
+                            "matched_strings": ai_strings,
+                        }
+                    )
             if rule_type == "exploit":
                 self.msg(f"YARA EXPLOIT: {loc_str}:{match.rule}")
 
@@ -5850,6 +5907,25 @@ class quicksand:
         ):
             self.results["risk"] = "high risk of exploit"
             self.results["rating"] = 3
+
+        if self.aiyara is not None or self._ai_findings:
+            ai_exp = len(self._ai_exploit_rules)
+            ai_warn = len(self._ai_warning_rules)
+            ai_feat = len(self._ai_feature_rules)
+            max_sev = "high" if ai_exp > 0 else ("medium" if ai_warn > 0 else ("low" if ai_feat > 0 else "none"))
+            self.results["ai_safety"] = {
+                "safe": ai_exp == 0 and ai_warn == 0,
+                "prompt_injection_detected": ai_exp > 0,
+                "encrypted_unreadable": bool(self.results.get("encrypted_unreadable", False)),
+                "exploit_count": ai_exp,
+                "warning_count": ai_warn,
+                "feature_count": ai_feat,
+                "max_severity": max_sev,
+                "findings": self._ai_findings,
+            }
+            if ai_exp > 0 and self.results["rating"] < 3:
+                self.results["rating"] = 3
+                self.results["risk"] = "high: AI prompt injection or active content"
 
         self.structure = self.structure.rstrip(",")
         self.results["structhash"] = hashlib.md5(self.structure.encode("utf-8")).hexdigest()
