@@ -6071,23 +6071,28 @@ class quicksand:
             return "ole"
         elif is_cart_file(doc):
             return "cart"
+        elif (
+            doc[:20] == LNK_MAGIC
+            or doc[:8] == CAB_MAGIC
+            or doc[:3] == GZIP_MAGIC
+            or doc.startswith((b"Rar!", b"MZ", b"CWS", b"FWS", b"7z\xbc\xaf"))
+            or doc[7:14] == b"**ACE**"
+        ):
+            return "data"
         elif OPENXML_MAGIC_SHORT in doc:
             return "openxml"
         elif doc[:2] == b"PK":
             return "zip"
+        elif head256.lstrip(b"\xef\xbb\xbf \t\r\n")[:5].lower() == b"<?xml":
+            if RE_XDP_HEADER.search(head1024):
+                return "xdp"
+            return "mso"
         elif RE_PDF_HEADER.search(head1024):
             return "pdf"
         elif RE_XDP_HEADER.search(head1024):
             return "xdp"
         elif doc[:4] == b"%!PS":
             return "ps"
-        elif (
-            doc[:20] == LNK_MAGIC
-            or doc[:8] == CAB_MAGIC
-            or doc[:3] == GZIP_MAGIC
-            or doc.startswith((b"Rar!", b"MZ", b"CWS", b"FWS", b"7z\xbc\xaf"))
-        ):
-            return "data"
         elif RE_MIME_HEADER.search(head256):
             return "mso"
         else:

@@ -1770,6 +1770,37 @@ def test_review_hardening_regressions_lnk_mime_zip_pdf_and_outlook():
     assert len(q_big.results["streams"].get("root-pdf_1_0", b"")) <= 2048
 
 
+def test_check_header_container_and_xml_polyglot_dispatch():
+    """RAR/ACE/7z containers storing uncompressed ZIP headers and XML-with-PDF-comment polyglots must dispatch cleanly."""
+    from quicksand import quicksand as qs_cls
+
+    # 1. RAR5 archive containing stored OOXML PK\x03\x04\x14\x00 bytes must stay "data", not "openxml"
+    rar_with_stored_zip = b"Rar!\x1a\x07\x01\x00" + b"\x00" * 32 + b"PK\x03\x04\x14\x00[Content_Types].xml"
+    assert qs_cls.check_header(rar_with_stored_zip) == "data"
+
+    # 2. ACE archive containing stored OOXML bytes must stay "data"
+    ace_with_stored_zip = b"\x6b\x28\x31\x00\x00\x00\x90**ACE**\x14\x14" + b"PK\x03\x04\x14\x00"
+    assert qs_cls.check_header(ace_with_stored_zip) == "data"
+
+    # 3. UTF-8 BOM XML with embedded %PDF-1.7 comment must route to "mso", not "pdf"
+    xml_pdf_comment = (
+        b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        b"<!--\r\n%PDF-1.7\r\n1 0 obj\r\n-->\r\n"
+        b"<PCSettings><SearchableContent xmlns=\"http://schemas.microsoft.com/Search/2013/SettingContent\">"
+        b"<DeepLink>cmd.exe</DeepLink></SearchableContent></PCSettings>"
+    )
+    assert qs_cls.check_header(xml_pdf_comment) == "mso"
+
+    # 4. XML XDP wrapper with %PDF comment must still route to "xdp"
+    xdp_pdf_comment = (
+        b"<?xml version=\"1.0\"?><!-- %PDF-1.7 --><xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"></xdp:xdp>"
+    )
+    assert qs_cls.check_header(xdp_pdf_comment) == "xdp"
+
+    # 5. Real PDF starting with %PDF- still routes to "pdf"
+    assert qs_cls.check_header(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n") == "pdf"
+
+
 class _SimpleMonkeyPatch:
     def __init__(self):
         self._undo = []
