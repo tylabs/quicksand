@@ -4914,6 +4914,7 @@ class quicksand:
 
     def analyse_openxml(self, doc: bytes, loc: str) -> Union[str, Exception]:
         """Extract and analyze streams inside an OpenXML / ZIP archive (including password-protected ZIPs)."""
+        self.scan_exploit(doc, loc)
         try:
             filebytes = BytesIO(doc)
             with zipfile.ZipFile(filebytes, allowZip64=True) as myzipfile:
@@ -6079,6 +6080,8 @@ class quicksand:
             or doc[7:14] == b"**ACE**"
         ):
             return "data"
+        elif doc[:5] == b"%PDF-":
+            return "pdf"
         elif OPENXML_MAGIC_SHORT in doc:
             return "openxml"
         elif doc[:2] == b"PK":

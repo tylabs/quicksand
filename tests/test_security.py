@@ -1797,8 +1797,9 @@ def test_check_header_container_and_xml_polyglot_dispatch():
     )
     assert qs_cls.check_header(xdp_pdf_comment) == "xdp"
 
-    # 5. Real PDF starting with %PDF- still routes to "pdf"
+    # 5. Real PDF starting with %PDF- (even with appended ZIP header) still routes to "pdf"
     assert qs_cls.check_header(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n") == "pdf"
+    assert qs_cls.check_header(b"%PDF-1.7\n%%EOF\nPK\x03\x04\x14\x00appended.zip") == "pdf"
 
 
 class _SimpleMonkeyPatch:
