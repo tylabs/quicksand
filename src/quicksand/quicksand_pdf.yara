@@ -2,7 +2,7 @@
  * Copyright (c) tylabs.com / malwaretracker.com
  * License: Detection Rule License 1.1 (DRL 1.1)
  * https://github.com/tylabs/quicksand/blob/main/RULES_LICENSE.md
- * Feed Version: 2026.12.05.5 | Built: 2026-12-05T18:46:21.201244+00:00
+ * Feed Version: 2026.12.07.9 | Built: 2026-12-07T21:18:11.728955+00:00
  */
 
 rule flash_exploit_CVE_2011_0609 {
